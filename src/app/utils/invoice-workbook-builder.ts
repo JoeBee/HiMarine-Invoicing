@@ -1,5 +1,7 @@
 import * as ExcelJS from 'exceljs';
-import JSZip from 'jszip';
+import { getCurrencyExcelFormat, getCurrencyLabel } from './currency.utils';
+import { formatDateAsLongText, getLocalTodayIsoDate } from './date.utils';
+import { sanitizeFileName } from './file.utils';
 
 export type InvoiceWorkbookBank = 'US' | 'UK' | 'EOS';
 
@@ -72,45 +74,6 @@ export interface InvoiceWorkbookResult {
     fileName: string;
 }
 
-const currencyLabelMap: Record<string, string> = {
-    'NZ$': 'NZD',
-    'A$': 'AUD',
-    'C$': 'CAD',
-    'S$': 'SGD',
-    '€': 'EUR',
-    '$': 'USD',
-    '£': 'GBP'
-};
-
-function getCurrencyLabel(currency: string): string {
-    return currencyLabelMap[currency] || 'GBP';
-}
-
-function getCurrencyExcelFormat(currency: string): string {
-    switch (currency) {
-        case 'NZ$':
-            return '"NZ$"#,##0.00';
-        case 'A$':
-            return '"A$"#,##0.00';
-        case 'C$':
-            return '"C$"#,##0.00';
-        case 'S$':
-            return '"S$"#,##0.00';
-        case '€':
-            return '€#,##0.00';
-        case '$':
-            return '$#,##0.00';
-        case '£':
-            return '£#,##0.00';
-        default:
-            return '£#,##0.00';
-    }
-}
-
-function sanitizeFileName(name: string): string {
-    return name.replace(/[<>:"/\\|?*]/g, '_');
-}
-
 function applyCambriaFontToWorkbook(workbook: ExcelJS.Workbook): void {
     workbook.eachSheet(worksheet => {
         worksheet.eachRow({ includeEmpty: true }, row => {
@@ -123,7 +86,7 @@ function applyCambriaFontToWorkbook(workbook: ExcelJS.Workbook): void {
                     const richTextValue = value as ExcelJS.CellRichTextValue;
                     richTextValue.richText = richTextValue.richText.map(part => ({
                         ...part,
-                        font: { ...(part.font || {}), name: 'Cambria', size: 11 }
+                        font: { ...(part.font || {}), name: 'Cambria', size: part.font?.size || 11 }
                     }));
                     cell.value = richTextValue;
                 }
@@ -140,21 +103,6 @@ function toUpperCaseText(value: unknown): string {
         return '';
     }
     return String(value).toUpperCase();
-}
-
-function formatDateAsText(dateString: string): string {
-    if (!dateString) {
-        return '';
-    }
-    const date = new Date(dateString);
-    if (Number.isNaN(date.getTime())) {
-        return '';
-    }
-    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const month = months[date.getMonth()];
-    const day = date.getDate().toString().padStart(2, '0');
-    const year = date.getFullYear();
-    return `${month} ${day}, ${year}`;
 }
 
 export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions): Promise<InvoiceWorkbookResult> {
@@ -176,10 +124,13 @@ export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions)
     const worksheet = workbook.addWorksheet('Invoice');
 
     worksheet.properties.showGridLines = false;
-    worksheet.views = [{ showGridLines: false }];
+    worksheet.views = [{ showGridLines: false, style: 'pageBreakPreview' }];
 
     const fetchImage = async (path: string): Promise<{ buffer: ArrayBuffer; width: number; height: number }> => {
         const response = await fetch(path);
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status} loading image at ${path}`);
+        }
         const buffer = await response.arrayBuffer();
         const blob = new Blob([buffer], { type: 'image/png' });
         const url = URL.createObjectURL(blob);
@@ -396,7 +347,7 @@ export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions)
         labelCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: false } as any;
 
         const valueCell = worksheet.getCell(`F${row}`);
-        valueCell.value = isDate && value ? formatDateAsText(value) : (value || '');
+        valueCell.value = isDate && value ? formatDateAsLongText(value) : (value || '');
         valueCell.font = { size: 11, name: 'Calibri', bold: true };
         valueCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: false } as any;
     };
@@ -700,7 +651,7 @@ export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions)
         : (termsStartRow + terms.length);
 
     const bottomImageRowPosition = lastTextRow + 2;
-    if ((worksheet as any)._bottomImageId) {
+    if ((worksheet as any)._bottomImageId !== undefined) {
         const originalWidth = (worksheet as any)._bottomImageWidth || 667;
         const originalHeight = (worksheet as any)._bottomImageHeight || 80;
         const newWidth = 1000;
@@ -736,63 +687,7 @@ export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions)
 
     applyCambriaFontToWorkbook(workbook);
 
-    let buffer = await workbook.xlsx.writeBuffer();
-    try {
-        const zip = await JSZip.loadAsync(buffer);
-        const worksheetFiles = Object.keys(zip.files).filter(name =>
-            name.startsWith('xl/worksheets/sheet') && name.endsWith('.xml')
-        );
-
-        if (worksheetFiles.length > 0) {
-            const worksheetXml = await zip.file(worksheetFiles[0])?.async('string');
-            if (worksheetXml) {
-                let modifiedXml = worksheetXml;
-                if (modifiedXml.includes('<sheetViews>')) {
-                    modifiedXml = modifiedXml.replace(
-                        /<sheetView([^>]*?)(\s*\/?>)/g,
-                        (match, attrs, closing) => {
-                            let cleanAttrs = attrs.replace(/\s*view="[^"]*"/g, '');
-                            if (cleanAttrs && !cleanAttrs.endsWith(' ')) {
-                                cleanAttrs += ' ';
-                            }
-                            return `<sheetView${cleanAttrs}view="pageBreakPreview"${closing}`;
-                        }
-                    );
-
-                    if (!modifiedXml.includes('view="pageBreakPreview"')) {
-                        modifiedXml = modifiedXml.replace(
-                            /<sheetViews>(\s*)<sheetView([^>]*?)(\s*\/?>)/g,
-                            (match, spacing, attrs, closing) => {
-                                let cleanAttrs = attrs.replace(/\s*view="[^"]*"/g, '');
-                                if (cleanAttrs && !cleanAttrs.endsWith(' ')) {
-                                    cleanAttrs += ' ';
-                                }
-                                return `<sheetViews>${spacing}<sheetView${cleanAttrs}view="pageBreakPreview"${closing}`;
-                            }
-                        );
-
-                        if (!modifiedXml.includes('view="pageBreakPreview"')) {
-                            modifiedXml = modifiedXml.replace(
-                                '<sheetViews>',
-                                '<sheetViews><sheetView view="pageBreakPreview"/>'
-                            );
-                        }
-                    }
-                } else {
-                    modifiedXml = modifiedXml.replace(
-                        /(<worksheet[^>]*>)/,
-                        '$1<sheetViews><sheetView view="pageBreakPreview"/></sheetViews>'
-                    );
-                }
-
-                zip.file(worksheetFiles[0], modifiedXml);
-            }
-        }
-
-        buffer = await zip.generateAsync({ type: 'arraybuffer' });
-    } catch (zipError) {
-        console.warn('Could not modify Excel file for Page Break Preview view:', zipError);
-    }
+    const buffer = await workbook.xlsx.writeBuffer();
 
     const blob = new Blob([buffer], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -815,7 +710,7 @@ export async function buildInvoiceStyleWorkbook(options: InvoiceWorkbookOptions)
             const filePrefix = selectedBank === 'EOS' ? 'EOS_Invoice' : 'HIMarine_Invoice';
             const categorySuffix = categoryOverride ? `_${categoryOverride}` : '';
             const invNum = appendAtoInvoiceNumber && data.invoiceNumber ? `${data.invoiceNumber}a` : data.invoiceNumber;
-            fileName = `${filePrefix}_${invNum}${categorySuffix}_${new Date().toISOString().split('T')[0]}`;
+            fileName = `${filePrefix}_${invNum}${categorySuffix}_${getLocalTodayIsoDate()}`;
         }
     }
 

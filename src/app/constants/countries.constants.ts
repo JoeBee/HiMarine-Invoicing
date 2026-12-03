@@ -6,12 +6,12 @@ export const COUNTRIES = [
     'Egypt', 'Estonia', 'Finland', 'France', 'Georgia', 'Germany', 'Gibraltar', 'Ghana',
     'Greece', 'Guatemala', 'Guinea', 'Hungary', 'Iceland', 'India', 'Indonesia', 'Iran', 'Iraq',
     'Ireland', 'Israel', 'Italy', 'Japan', 'Jordan', 'Kazakhstan', 'Kenya',
-    'Kuwait', 'Latvia', 'Lebanon', 'Lithuania', 'Luxembourg', 'Malaysia',
+    'Kuwait', 'Latvia', 'Lebanon', 'Libya', 'Lithuania', 'Luxembourg', 'Malaysia',
     'Malta', 'Mexico', 'Morocco', 'Mozambique', 'Namibia', 'Netherlands', 'New Zealand', 'Nigeria',
     'Norway', 'Oman', 'Pakistan', 'Panama', 'Peru', 'Philippines', 'Poland', 'Portugal',
     'Qatar', 'Romania', 'Russia', 'Saudi Arabia', 'Singapore', 'Slovakia',
     'Slovenia', 'South Africa', 'South Korea', 'Spain', 'Sri Lanka', 'Sweden',
-    'Switzerland', 'Taiwan', 'Thailand', 'Turkey', 'UAE', 'Ukraine', 'United Kingdom',
+    'Switzerland', 'Taiwan', 'Tanzania', 'Thailand', 'Tunisia', 'Turkey', 'UAE', 'Ukraine', 'United Kingdom',
     'United States', 'Uruguay', 'Vietnam'
 ];
 

@@ -1,14 +1,21 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, DestroyRef, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { DataService, ProcessedDataRow, ExcelProcessedData, ExcelItemData } from '../../services/data.service';
 import { LoggingService } from '../../services/logging.service';
-import * as XLSX from 'xlsx';
-import { saveAs } from 'file-saver';
-import jsPDF from 'jspdf';
 import { buildInvoiceStyleWorkbook, InvoiceWorkbookOptions } from '../../utils/invoice-workbook-builder';
 import { COUNTRIES, COUNTRY_PORTS } from '../../constants/countries.constants';
+import { COMPANY_BANK_PRESETS, EMPTY_COMPANY_BANK_DETAILS } from '../../constants/company-bank.constants';
+import {
+    CURRENCY_OPTIONS,
+    DEFAULT_USD_EXCHANGE_RATES,
+    getCurrencyLabel,
+    mapSymbolToCurrencyCode
+} from '../../utils/currency.utils';
+import { formatDateForFilename, getLocalTodayIsoDate } from '../../utils/date.utils';
+import { downloadBlob } from '../../utils/file.utils';
 
 interface InvoiceItem {
     pos: number;
@@ -26,9 +33,9 @@ interface ImoMapping {
     imo: string;
     vessel: string;
     vesselName: string;
-    vesselName2: string;
+    vesselName2?: string;
     vesselAddress: string;
-    vesselAddress2: string;
+    vesselAddress2?: string;
     vesselCity: string;
     vesselCountry: string;
 }
@@ -46,7 +53,6 @@ interface InvoiceData {
     totalGBP: number;
     deliveryFee: number;
     grandTotal: number;
-    // Our Company Details
     ourCompanyName: string;
     ourCompanyAddress: string;
     ourCompanyAddress2: string;
@@ -54,14 +60,12 @@ interface InvoiceData {
     ourCompanyCountry: string;
     ourCompanyPhone: string;
     ourCompanyEmail: string;
-    // Billing Information
     vesselName: string;
     vesselName2: string;
     vesselAddress: string;
     vesselAddress2: string;
     vesselCity: string;
     vesselCountry: string;
-    // Bank Details
     bankName: string;
     bankAddress: string;
     iban: string;
@@ -69,15 +73,13 @@ interface InvoiceData {
     accountTitle: string;
     accountNumber: string;
     sortCode: string;
-    achRouting?: string; // For US bank details
-    intermediaryBic?: string; // For EOS bank details
-    // Fees
+    achRouting?: string;
+    intermediaryBic?: string;
     portFee: number;
     agencyFee: number;
     transportCustomsLaunchFees: number;
     launchFee: number;
     discountPercent: number;
-    // Export
     exportFileName?: string;
 }
 
@@ -86,54 +88,32 @@ interface InvoiceData {
     standalone: true,
     imports: [CommonModule, FormsModule],
     templateUrl: './invoice.component.html',
-    styleUrls: ['./invoice.component.scss']
+    styleUrl: './invoice.component.scss'
 })
 export class InvoiceComponent implements OnInit {
-    processedData: ProcessedDataRow[] = [];
-    hasDataToInvoice = false;
-    selectedBank: string = ''; // Default to empty (no selection)
-    primaryCurrency: string = ''; // Will be updated from Excel file
-    selectedCurrency: string | null = null; // The selected currency from radio buttons (null = no selection)
+    private readonly dataService = inject(DataService);
+    private readonly loggingService = inject(LoggingService);
+    private readonly http = inject(HttpClient);
+    private readonly destroyRef = inject(DestroyRef);
 
-    // Toggle switch for Split Invoices / One Invoice
-    splitFileMode: boolean = false; // false = "Split invoices" (default), true = "One invoice"
-    
-    // Toggle switch for Show USD
-    showUSD: boolean = false; // Default to off
-    
-    // Exchange rate for USD conversion
-    exchangeRate: number = 1; // Default to 1 (1:1 conversion)
+    selectedBank = '';
+    primaryCurrency = '';
+    selectedCurrency: string | null = null;
+    splitFileMode = false; // false = "Split invoices" (default), true = "One invoice"
+    showUSD = false;
+    exchangeRate = 1;
 
-    // Currency options matching OurQuoteComponent
-    readonly currencyOptions: Array<{ code: string; label: string }> = [
-        { code: 'GBP', label: 'GBP (£)' },
-        { code: 'EUR', label: 'EUR (€)' },
-        { code: 'AUD', label: 'AUD (A$)' },
-        { code: 'NZD', label: 'NZD (NZ$)' },
-        { code: 'USD', label: 'USD ($)' },
-        { code: 'CAD', label: 'CAD (C$)' },
-        { code: 'SGD', label: 'SGD (S$)' }
-    ];
-
-    // Country dropdown options
+    readonly currencyOptions = CURRENCY_OPTIONS;
     countries = COUNTRIES;
-
-    // Available ports for selected country
     availablePorts: string[] = [];
-
-    // Country to ports mapping
     countryPorts: { [key: string]: string[] } = COUNTRY_PORTS;
-
-    // IMO mappings
     imoMappings: ImoMapping[] = [];
-    
-    // Available IMO numbers (sorted)
     availableImos: string[] = [];
 
     invoiceData: InvoiceData = {
         imo: '',
         invoiceNumber: 'Invoice ',
-        invoiceDate: this.getTodayDate(),
+        invoiceDate: getLocalTodayIsoDate(),
         vessel: '',
         country: '',
         port: '',
@@ -143,104 +123,86 @@ export class InvoiceComponent implements OnInit {
         totalGBP: 0,
         deliveryFee: 0,
         grandTotal: 0,
-        // Our Company Details
-        ourCompanyName: '',
-        ourCompanyAddress: '',
-        ourCompanyAddress2: '',
-        ourCompanyCity: '',
-        ourCompanyCountry: '',
-        ourCompanyPhone: '',
-        ourCompanyEmail: '',
-        // Billing Information
+        ...EMPTY_COMPANY_BANK_DETAILS,
         vesselName: '',
         vesselName2: '',
         vesselAddress: '',
         vesselAddress2: '',
         vesselCity: '',
         vesselCountry: '',
-        // Bank Details
-        bankName: '',
-        bankAddress: '',
-        iban: '',
-        swiftCode: '',
-        accountTitle: '',
-        accountNumber: '',
-        sortCode: '',
-        achRouting: '',
-        intermediaryBic: '',
-        // Fees
         portFee: 0,
         agencyFee: 0,
         transportCustomsLaunchFees: 0,
         launchFee: 0,
         discountPercent: 0,
-        // Export
         exportFileName: ''
     };
 
-    constructor(
-        private dataService: DataService,
-        private loggingService: LoggingService,
-        private http: HttpClient
-    ) { }
+    ngOnInit(): void {
+        this.loadImoMappings();
+        this.selectedCurrency = null;
+        this.primaryCurrency = '';
 
-    private getTodayDate(): string {
-        const today = new Date();
-        return today.toISOString().split('T')[0]; // Returns YYYY-MM-DD format
+        this.dataService.excelData$
+            .pipe(takeUntilDestroyed(this.destroyRef))
+            .subscribe(data => {
+                if (data) {
+                    this.convertExcelDataToInvoiceItems(data);
+                    this.loggingService.logDataProcessing('invoice_data_updated', {
+                        totalItems: this.invoiceData.items.length,
+                        totalAmount: this.invoiceData.totalGBP,
+                        finalAmount: this.invoiceData.grandTotal
+                    }, 'InvoiceComponent');
+                } else {
+                    this.selectedCurrency = null;
+                    this.primaryCurrency = '';
+                    this.invoiceData.items = [];
+                }
+            });
+
+        this.dataService.processedData$
+            .pipe(takeUntilDestroyed(this.destroyRef))
+            .subscribe(data => {
+                if (!this.dataService.getExcelData()) {
+                    if (data && data.length > 0) {
+                        this.convertToInvoiceItems(data);
+                    } else {
+                        this.selectedCurrency = null;
+                        this.primaryCurrency = '';
+                        this.invoiceData.items = [];
+                    }
+                }
+            });
     }
 
     private generateAutoFileName(): void {
         const parts: string[] = [];
 
         const invNum = (this.invoiceData.invoiceNumber || '').trim();
-        const startsWithInvoice = invNum.toLowerCase().startsWith('invoice');
-
-        // Invoice prefix (only if not already in invoiceNumber)
-        if (!startsWithInvoice) {
+        if (!invNum.toLowerCase().startsWith('invoice')) {
             parts.push('Invoice');
         }
-
-        // Invoice Number
         if (invNum) {
             parts.push(invNum);
         }
-
-        // Today's Date
         if (this.invoiceData.invoiceDate) {
-            const date = new Date(this.invoiceData.invoiceDate);
-            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
-            const month = months[date.getMonth()];
-            const day = date.getDate();
-            const year = date.getFullYear();
-            parts.push(`${day}-${month}-${year}`);
+            const formattedDate = formatDateForFilename(this.invoiceData.invoiceDate);
+            if (formattedDate) {
+                parts.push(formattedDate);
+            }
         }
-
-        // Vessel (from Invoice Details)
         if (this.invoiceData.vessel) {
             parts.push(this.invoiceData.vessel);
         }
-
-        // Country
         if (this.invoiceData.country) {
             parts.push(this.invoiceData.country);
         }
-
-        // Port
         if (this.invoiceData.port) {
             parts.push(this.invoiceData.port);
         }
-
-        // Category
         if (this.invoiceData.category) {
-            // If category is 'Bonds and Provisions', use placeholder
-            if (this.invoiceData.category === 'Bonds and Provisions') {
-                parts.push('<Category>');
-            } else {
-                parts.push(this.invoiceData.category);
-            }
+            parts.push(this.invoiceData.category === 'Bonds and Provisions' ? '<Category>' : this.invoiceData.category);
         }
-
-        // Invoice Due
         if (this.invoiceData.invoiceDue) {
             parts.push(this.invoiceData.invoiceDue);
         }
@@ -249,281 +211,98 @@ export class InvoiceComponent implements OnInit {
     }
 
     onCountryChange(): void {
-        // Reset port when country changes
         this.invoiceData.port = '';
-
-        // Update available ports based on selected country
-        if (this.invoiceData.country && this.countryPorts[this.invoiceData.country]) {
-            this.availablePorts = this.countryPorts[this.invoiceData.country];
-        } else {
-            this.availablePorts = [];
-        }
-
-        // Update filename
+        this.availablePorts = this.invoiceData.country && this.countryPorts[this.invoiceData.country]
+            ? this.countryPorts[this.invoiceData.country]
+            : [];
         this.generateAutoFileName();
     }
 
     onInvoiceDetailChange(): void {
-        // Update filename when invoice details change
         this.generateAutoFileName();
     }
 
     private loadImoMappings(): void {
-        this.http.get<ImoMapping[]>('/assets/constants/imo-mappings.json').subscribe({
-            next: (mappings) => {
-                this.imoMappings = mappings;
-                // Extract and sort IMO numbers
-                this.availableImos = mappings
-                    .map(m => m.imo)
-                    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
-            },
-            error: (error) => {
-                console.error('Failed to load IMO mappings:', error);
-            }
-        });
+        this.http.get<ImoMapping[]>('/assets/constants/imo-mappings.json')
+            .pipe(takeUntilDestroyed(this.destroyRef))
+            .subscribe({
+                next: (mappings) => {
+                    this.imoMappings = mappings;
+                    this.availableImos = mappings
+                        .map(m => m.imo)
+                        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+                },
+                error: (error) => {
+                    this.loggingService.logError(error as Error, 'load_imo_mappings', 'InvoiceComponent');
+                }
+            });
     }
 
     onImoChange(): void {
+        // Strip any non-numeric characters (covers paste as well as typing)
+        this.invoiceData.imo = (this.invoiceData.imo || '').replace(/\D+/g, '');
+
         if (!this.invoiceData.imo || this.imoMappings.length === 0) {
             return;
         }
 
         const mapping = this.imoMappings.find(m => m.imo === this.invoiceData.imo);
         if (mapping) {
-            // Populate fields - overwrite existing data
-            this.invoiceData.vessel = mapping.vessel;
-            this.invoiceData.vesselName = mapping.vesselName;
-            this.invoiceData.vesselName2 = mapping.vesselName2;
-            this.invoiceData.vesselAddress = mapping.vesselAddress;
-            this.invoiceData.vesselAddress2 = mapping.vesselAddress2;
-            this.invoiceData.vesselCity = mapping.vesselCity;
-            this.invoiceData.vesselCountry = mapping.vesselCountry;
-            
-            // Trigger change handlers
+            this.invoiceData.vessel = mapping.vessel ?? '';
+            this.invoiceData.vesselName = mapping.vesselName ?? '';
+            this.invoiceData.vesselName2 = mapping.vesselName2 ?? '';
+            this.invoiceData.vesselAddress = mapping.vesselAddress ?? '';
+            this.invoiceData.vesselAddress2 = mapping.vesselAddress2 ?? '';
+            this.invoiceData.vesselCity = mapping.vesselCity ?? '';
+            this.invoiceData.vesselCountry = mapping.vesselCountry ?? '';
             this.onInvoiceDetailChange();
-        }
-    }
-
-    onImoKeyPress(event: KeyboardEvent): void {
-        // Allow only numbers (0-9) and backspace, delete, tab, escape, enter, and arrow keys
-        const charCode = event.which ? event.which : event.keyCode;
-        if (charCode > 31 && (charCode < 48 || charCode > 57)) {
-            event.preventDefault();
         }
     }
 
     clearImo(): void {
         this.invoiceData.imo = '';
-        // Optionally clear the populated fields when IMO is cleared
-        // Uncomment the following lines if you want to clear related fields when IMO is cleared
-        // this.invoiceData.vessel = '';
-        // this.invoiceData.vesselName = '';
-        // this.invoiceData.vesselName2 = '';
-        // this.invoiceData.vesselAddress = '';
-        // this.invoiceData.vesselAddress2 = '';
-        // this.invoiceData.vesselCity = '';
-        // this.invoiceData.vesselCountry = '';
     }
 
     onCompanySelectionChange(): void {
-        // Clear all bank details first
-        this.clearBankDetails();
+        // Only reset company & bank fields — preserve vessel/billing details!
+        Object.assign(this.invoiceData, EMPTY_COMPANY_BANK_DETAILS);
 
-        // Populate bank details based on selection
-        switch (this.selectedBank) {
-            case 'UK':
-                this.populateUKBankDetails();
-                break;
-            case 'US':
-                this.populateUSBankDetails();
-                break;
-            case 'EOS':
-                this.populateEOSBankDetails();
-                break;
-            default:
-                // Keep fields blank
-                break;
+        if (this.selectedBank === 'UK') {
+            Object.assign(this.invoiceData, COMPANY_BANK_PRESETS.UK);
+        } else if (this.selectedBank === 'US') {
+            Object.assign(this.invoiceData, COMPANY_BANK_PRESETS.US);
+        } else if (this.selectedBank === 'EOS') {
+            Object.assign(this.invoiceData, COMPANY_BANK_PRESETS.EOS);
         }
     }
 
     onToggleChange(): void {
-        // Handle toggle change logic here
-        // splitFileMode = false means "Split invoices" (default)
-        // splitFileMode = true means "One invoice"
-        console.log('Toggle changed:', this.splitFileMode ? 'One invoice' : 'Split invoices');
-        // Add any additional logic you need when the toggle changes
-    }
-
-    private clearBankDetails(): void {
-        // Clear Our Company Details
-        this.invoiceData.ourCompanyName = '';
-        this.invoiceData.ourCompanyAddress = '';
-        this.invoiceData.ourCompanyAddress2 = '';
-        this.invoiceData.ourCompanyCity = '';
-        this.invoiceData.ourCompanyCountry = '';
-        this.invoiceData.ourCompanyPhone = '';
-        this.invoiceData.ourCompanyEmail = '';
-
-        // Clear Billing Information
-        this.invoiceData.vesselName = '';
-        this.invoiceData.vesselName2 = '';
-        this.invoiceData.vesselAddress = '';
-        this.invoiceData.vesselAddress2 = '';
-        this.invoiceData.vesselCity = '';
-        this.invoiceData.vesselCountry = '';
-
-        // Clear Bank Details
-        this.invoiceData.bankName = '';
-        this.invoiceData.bankAddress = '';
-        this.invoiceData.iban = '';
-        this.invoiceData.swiftCode = '';
-        this.invoiceData.accountTitle = '';
-        this.invoiceData.accountNumber = '';
-        this.invoiceData.sortCode = '';
-        this.invoiceData.achRouting = '';
-        this.invoiceData.intermediaryBic = '';
-    }
-
-    private populateUKBankDetails(): void {
-        // Our Company Details
-        this.invoiceData.ourCompanyName = 'HI MARINE COMPANY LIMITED';
-        this.invoiceData.ourCompanyAddress = '167-169 Great Portland Street';
-        this.invoiceData.ourCompanyAddress2 = '';
-        this.invoiceData.ourCompanyCity = 'London, London, W1W 5PF';
-        this.invoiceData.ourCompanyCountry = 'United Kingdom';
-        this.invoiceData.ourCompanyPhone = '';
-        this.invoiceData.ourCompanyEmail = 'office@himarinecompany.com';
-
-        // Billing Information (do not auto-populate; keep blank by default)
-        this.invoiceData.vesselName = '';
-        this.invoiceData.vesselName2 = '';
-        this.invoiceData.vesselAddress = '';
-        this.invoiceData.vesselAddress2 = '';
-        this.invoiceData.vesselCity = '';
-        this.invoiceData.vesselCountry = '';
-
-        // Bank Details
-        this.invoiceData.bankName = 'Lloyds Bank plc';
-        this.invoiceData.bankAddress = '6 Market Place, Oldham, OL11JG, United Kingdom';
-        this.invoiceData.iban = 'GB84LOYD30962678553260';
-        this.invoiceData.swiftCode = 'LOYDGB21446';
-        this.invoiceData.accountTitle = 'HI MARINE COMPANY LIMITED';
-        this.invoiceData.accountNumber = '78553260';
-        this.invoiceData.sortCode = '30-96-26';
-    }
-
-    private populateUSBankDetails(): void {
-        // Our Company Details
-        this.invoiceData.ourCompanyName = 'HI MARINE COMPANY INC.';
-        this.invoiceData.ourCompanyAddress = '9407 N.E. Vancouver Mall Drive, Suite 104';
-        this.invoiceData.ourCompanyAddress2 = '';
-        this.invoiceData.ourCompanyCity = 'Vancouver, WA  98662';
-        this.invoiceData.ourCompanyCountry = 'USA';
-        this.invoiceData.ourCompanyPhone = '+1 857 2045786';
-        this.invoiceData.ourCompanyEmail = 'office@himarinecompany.com';
-
-        // Billing Information (do not auto-populate; keep blank by default)
-        this.invoiceData.vesselName = '';
-        this.invoiceData.vesselName2 = '';
-        this.invoiceData.vesselAddress = '';
-        this.invoiceData.vesselAddress2 = '';
-        this.invoiceData.vesselCity = '';
-        this.invoiceData.vesselCountry = '';
-
-        // Bank Details
-        this.invoiceData.bankName = 'Bank of America';
-        this.invoiceData.bankAddress = '100 West 33d Street New York, New York 10001';
-        this.invoiceData.accountNumber = '466002755612';
-        this.invoiceData.swiftCode = 'BofAUS3N';
-        this.invoiceData.achRouting = '011000138';
-        this.invoiceData.accountTitle = 'Hi Marine Company Inc.';
-    }
-
-    private populateEOSBankDetails(): void {
-        // Our Company Details
-        this.invoiceData.ourCompanyName = 'EOS SUPPLY LTD';
-        this.invoiceData.ourCompanyAddress = '85 Great Portland Street, First Floor';
-        this.invoiceData.ourCompanyAddress2 = '';
-        this.invoiceData.ourCompanyCity = 'London, England, W1W 7LT';
-        this.invoiceData.ourCompanyCountry = 'United Kingdom';
-        this.invoiceData.ourCompanyPhone = '';
-        this.invoiceData.ourCompanyEmail = '';
-
-        // Billing Information (do not auto-populate; keep blank by default)
-        this.invoiceData.vesselName = '';
-        this.invoiceData.vesselName2 = '';
-        this.invoiceData.vesselAddress = '';
-        this.invoiceData.vesselAddress2 = '';
-        this.invoiceData.vesselCity = '';
-        this.invoiceData.vesselCountry = '';
-
-        // Bank Details
-        this.invoiceData.bankName = 'Revolut Ltd';
-        this.invoiceData.bankAddress = '7 Westferry Circus, London, England, E14 4HD';
-        this.invoiceData.iban = 'GB64REVO00996912321885';
-        this.invoiceData.swiftCode = 'REVOGB21XXX';
-        this.invoiceData.intermediaryBic = 'CHASGB2L';
-        this.invoiceData.accountTitle = 'EOS SUPPLY LTD';
-        this.invoiceData.accountNumber = '69340501';
-        this.invoiceData.sortCode = '04-00-75';
-    }
-
-    ngOnInit(): void {
-        this.loadImoMappings();
-        // Ensure currency is cleared initially
-        this.selectedCurrency = null;
-        this.primaryCurrency = '';
-        
-        // Subscribe to Excel data from captains-order component
-        this.dataService.excelData$.subscribe(data => {
-            if (data) {
-                this.convertExcelDataToInvoiceItems(data);
-                this.hasDataToInvoice = this.invoiceData.items.length > 0;
-
-                this.loggingService.logDataProcessing('invoice_data_updated', {
-                    totalItems: this.invoiceData.items.length,
-                    totalAmount: this.invoiceData.totalGBP,
-                    finalAmount: this.invoiceData.grandTotal
-                }, 'InvoiceComponent');
-            } else {
-                // Clear currency if no data
-                this.selectedCurrency = null;
-                this.primaryCurrency = '';
-                this.invoiceData.items = [];
-                this.hasDataToInvoice = false;
-            }
-        });
-
-        // Also subscribe to processed data for backward compatibility
-        this.dataService.processedData$.subscribe(data => {
-            this.processedData = data;
-            if (!this.dataService.getExcelData()) {
-                if (data && data.length > 0) {
-                    this.convertToInvoiceItems(data);
-                    this.hasDataToInvoice = data.some(row => row.count > 0);
-                } else {
-                    // Clear currency if no legacy data
-                    this.selectedCurrency = null;
-                    this.primaryCurrency = '';
-                    this.invoiceData.items = [];
-                    this.hasDataToInvoice = false;
-                }
-            }
-        });
+        this.loggingService.logUserAction('invoice_split_mode_toggled', {
+            mode: this.splitFileMode ? 'One invoice' : 'Split invoices'
+        }, 'InvoiceComponent');
     }
 
     private convertExcelDataToInvoiceItems(data: ExcelProcessedData): void {
         const allItems: ExcelItemData[] = [];
 
-        // Combine items from all tabs (PROVISIONS, FRESH PROVISIONS, BOND)
-        const tabs = ['PROVISIONS', 'FRESH PROVISIONS', 'BOND'];
-        tabs.forEach(tabName => {
-            if (data[tabName] && data[tabName].items) {
-                allItems.push(...data[tabName].items);
-            }
-        });
+        // Prioritize standard tabs first, then include any other non-cover-sheet tabs
+        const preferredOrder = ['PROVISIONS', 'FRESH PROVISIONS', 'BOND'];
+        const processedKeys = new Set<string>();
 
-        // Convert to invoice items
+        for (const tabName of preferredOrder) {
+            const matchedKey = Object.keys(data).find(k => k.toUpperCase() === tabName);
+            if (matchedKey && data[matchedKey]?.items) {
+                allItems.push(...data[matchedKey].items);
+                processedKeys.add(matchedKey);
+            }
+        }
+
+        for (const [tabName, tabInfo] of Object.entries(data)) {
+            if (!processedKeys.has(tabName) && tabName.toUpperCase() !== 'COVER SHEET' && tabInfo?.items) {
+                allItems.push(...tabInfo.items);
+            }
+        }
+
         this.invoiceData.items = allItems.map((item, index) => ({
             pos: index + 1,
             description: item.description,
@@ -536,12 +315,8 @@ export class InvoiceComponent implements OnInit {
             currency: item.currency
         }));
 
-        // Auto-determine category based on tabName values
         this.determineCategoryFromItems();
-
-        // Detect primary currency from the items (most common currency)
         this.detectPrimaryCurrency();
-
         this.calculateTotals();
     }
 
@@ -552,21 +327,17 @@ export class InvoiceComponent implements OnInit {
             return;
         }
 
-        // Collect unique tabName values
-        const uniqueTabs = new Set(this.invoiceData.items.map(item => item.tabName));
+        const uniqueTabs = new Set(this.invoiceData.items.map(item => item.tabName.toUpperCase()));
+        const hasBond = uniqueTabs.has('BOND');
+        const hasProvisions = uniqueTabs.has('PROVISIONS') || uniqueTabs.has('FRESH PROVISIONS');
 
-        // Determine category based on tabName values
-        if (uniqueTabs.has('BOND') && !uniqueTabs.has('PROVISIONS') && !uniqueTabs.has('FRESH PROVISIONS')) {
-            // Only BOND
+        if (hasBond && !hasProvisions) {
             this.invoiceData.category = 'Bond';
-        } else if ((uniqueTabs.has('PROVISIONS') || uniqueTabs.has('FRESH PROVISIONS')) && !uniqueTabs.has('BOND')) {
-            // Only PROVISIONS or FRESH PROVISIONS
+        } else if (hasProvisions && !hasBond) {
             this.invoiceData.category = 'Provisions';
-        } else if (uniqueTabs.has('BOND') && (uniqueTabs.has('PROVISIONS') || uniqueTabs.has('FRESH PROVISIONS'))) {
-            // Both BOND and PROVISIONS/FRESH PROVISIONS
+        } else if (hasBond && hasProvisions) {
             this.invoiceData.category = 'Bonds and Provisions';
         } else {
-            // Fallback for any other cases
             this.invoiceData.category = '';
         }
 
@@ -580,24 +351,13 @@ export class InvoiceComponent implements OnInit {
             return;
         }
 
-        // Count occurrences of each currency
-        const currencyCount: { [key: string]: number } = {};
-        this.invoiceData.items.forEach(item => {
-            const currency = item.currency;
-            if (currency) { // Only count if currency is not empty
-                currencyCount[currency] = (currencyCount[currency] || 0) + 1;
+        const currencyCount: Record<string, number> = {};
+        for (const item of this.invoiceData.items) {
+            if (item.currency) {
+                currencyCount[item.currency] = (currencyCount[item.currency] || 0) + 1;
             }
-        });
-
-        // If no currencies found (e.g. all items have empty currency), reset everything
-        const currencies = Object.keys(currencyCount);
-        if (currencies.length === 0) {
-            this.primaryCurrency = '';
-            this.selectedCurrency = null;
-            return;
         }
 
-        // Find the most common currency
         let maxCount = 0;
         let mostCommonCurrency = '';
         for (const [currency, count] of Object.entries(currencyCount)) {
@@ -609,12 +369,7 @@ export class InvoiceComponent implements OnInit {
 
         if (mostCommonCurrency) {
             this.primaryCurrency = mostCommonCurrency;
-            
-            // Map detecting currency to our currency codes
-            const mappedCurrency = this.mapSymbolToCode(mostCommonCurrency);
-            this.selectedCurrency = mappedCurrency;
-
-            // Initialize exchange rate with default for the detected currency
+            this.selectedCurrency = mapSymbolToCurrencyCode(mostCommonCurrency);
             this.initializeExchangeRate(mostCommonCurrency);
         } else {
             this.primaryCurrency = '';
@@ -622,81 +377,23 @@ export class InvoiceComponent implements OnInit {
         }
     }
 
-    private mapSymbolToCode(symbol: string): string {
-        switch (symbol) {
-            case '£': return 'GBP';
-            case '€': return 'EUR';
-            case 'A$': return 'AUD';
-            case 'NZ$': return 'NZD';
-            case '$': return 'USD';
-            case 'C$': return 'CAD';
-            case 'S$': return 'SGD';
-            default: 
-                // Try to find by label content
-                const found = this.currencyOptions.find(opt => opt.label.includes(symbol));
-                return found ? found.code : 'GBP';
-        }
-    }
-
     onCurrencySelectionChange(): void {
-        // Update primary currency based on selection
-        // We need to convert the code back to symbol for primaryCurrency used in templates
         const option = this.currencyOptions.find(opt => opt.code === this.selectedCurrency);
         if (option) {
-            // Extract symbol from label e.g. "GBP (£)" -> "£"
-            const match = option.label.match(/\((.*?)\)/);
-            if (match && match[1]) {
-                this.primaryCurrency = match[1];
-                // Also update exchange rate defaults
-                this.initializeExchangeRate(this.primaryCurrency);
-            }
+            this.primaryCurrency = option.symbol;
+            this.initializeExchangeRate(this.primaryCurrency);
         }
     }
 
     getCurrencyLabel(currency: string): string {
-        if (!currency) {
-            return '';
-        }
-        
-        // Remove any duplicates or extra characters that might have been concatenated
-        const cleanCurrency = currency.trim();
-        
-        switch (cleanCurrency) {
-            case 'NZ$':
-                return 'NZD';
-            case 'A$':
-                return 'AUD';
-            case 'C$':
-                return 'CAD';
-            case 'S$':
-                return 'SGD';
-            case '€':
-                return 'EUR';
-            case '$':
-                return 'USD';
-            case '£':
-                return 'GBP';
-            default:
-                // If currency contains both code and symbol, extract just the code
-                if (cleanCurrency.includes('NZD')) return 'NZD';
-                if (cleanCurrency.includes('AUD')) return 'AUD';
-                if (cleanCurrency.includes('CAD')) return 'CAD';
-                if (cleanCurrency.includes('SGD')) return 'SGD';
-                if (cleanCurrency.includes('EUR')) return 'EUR';
-                if (cleanCurrency.includes('USD')) return 'USD';
-                if (cleanCurrency.includes('GBP')) return 'GBP';
-                return 'GBP';
-        }
+        return getCurrencyLabel(currency);
     }
 
     convertToUSD(amount: number, fromCurrency: string): number {
         if (!fromCurrency || fromCurrency === '$') {
-            return amount; // Already USD
+            return amount;
         }
-
-        // Use the user-entered exchange rate
-        const rate = this.exchangeRate || 1;
-        return amount * rate;
+        return amount * (this.exchangeRate || 1);
     }
 
     private initializeExchangeRate(currency: string): void {
@@ -704,43 +401,11 @@ export class InvoiceComponent implements OnInit {
             this.exchangeRate = 1;
             return;
         }
-
-        // Set default exchange rate based on currency (approximate rates)
-        const defaultRates: { [key: string]: number } = {
-            '£': 1.27,   // GBP to USD
-            '€': 1.08,   // EUR to USD
-            'A$': 0.66,  // AUD to USD
-            'NZ$': 0.61, // NZD to USD
-            'C$': 0.73,  // CAD to USD
-            'S$': 0.74   // SGD to USD
-        };
-
-        this.exchangeRate = defaultRates[currency] || 1;
+        this.exchangeRate = DEFAULT_USD_EXCHANGE_RATES[currency] || 1;
     }
 
     getTotalUSD(): number {
         return this.convertToUSD(this.invoiceData.grandTotal, this.primaryCurrency);
-    }
-
-    getCurrencyExcelFormat(currency: string): string {
-        switch (currency) {
-            case 'NZ$':
-                return '"NZ$"#,##0.00';
-            case 'A$':
-                return '"A$"#,##0.00';
-            case 'C$':
-                return '"C$"#,##0.00';
-            case 'S$':
-                return '"S$"#,##0.00';
-            case '€':
-                return '€#,##0.00';
-            case '$':
-                return '$#,##0.00';
-            case '£':
-                return '£#,##0.00';
-            default:
-                return '£#,##0.00';
-        }
     }
 
     private convertToInvoiceItems(data: ProcessedDataRow[]): void {
@@ -753,29 +418,21 @@ export class InvoiceComponent implements OnInit {
             qty: row.count,
             price: row.price,
             total: row.count * row.price,
-            tabName: 'LEGACY', // Default value for legacy data
-            currency: '£' // Default to GBP for legacy data
+            tabName: 'LEGACY',
+            currency: '£'
         }));
 
-        // Auto-determine category based on tabName values
         this.determineCategoryFromItems();
-
-        // For legacy data, use GBP as primary currency
         this.primaryCurrency = '£';
         this.selectedCurrency = 'GBP';
-
         this.calculateTotals();
     }
 
     calculateTotals(): void {
-        // Sum of all item totals (pre-discount)
         this.invoiceData.totalGBP = this.invoiceData.items.reduce((sum, item) => sum + item.total, 0);
-
-        // Discount is applied only to the items total
         const discountFactor = 1 - (this.invoiceData.discountPercent || 0) / 100;
         const discountedItemsTotal = this.invoiceData.totalGBP * discountFactor;
 
-        // Sum all fee components
         const feesTotal =
             (this.invoiceData.deliveryFee || 0) +
             (this.invoiceData.portFee || 0) +
@@ -783,330 +440,14 @@ export class InvoiceComponent implements OnInit {
             (this.invoiceData.transportCustomsLaunchFees || 0) +
             (this.invoiceData.launchFee || 0);
 
-        // Final amount = discounted items total + fees
         this.invoiceData.grandTotal = discountedItemsTotal + feesTotal;
     }
 
-    get includedItems(): ProcessedDataRow[] {
-        return this.processedData.filter(row => row.count > 0);
-    }
-
-    get includedItemsCount(): number {
-        return this.includedItems.length;
-    }
-
-    get totalAmount(): number {
-        return this.includedItems.reduce((sum, row) => sum + (row.count * row.price), 0);
-    }
-
-    get finalTotalAmount(): number {
-        return this.totalAmount * 1.10 / 0.9;
-    }
-
-    generateInvoice(): void {
-        this.loggingService.logButtonClick('generate_invoice_excel', 'InvoiceComponent', {
-            totalItems: this.processedData.length,
-            itemsToInvoice: this.includedItems.length,
-            totalAmount: this.totalAmount,
-            finalAmount: this.finalTotalAmount
-        });
-
-        const includedData = this.processedData.filter(row => row.count > 0);
-
-        if (includedData.length === 0) {
-            this.loggingService.logUserAction('invoice_generation_failed', {
-                reason: 'no_items_selected'
-            }, 'InvoiceComponent');
-            alert('No items selected for invoice. Please set a count greater than 0 for items you want to invoice.');
-            return;
-        }
-
-        // Prepare data for Excel
-        const worksheetData = [
-            ['File Name', 'Description', 'Count', 'Remarks', 'Unit Price', 'Total Price'],
-            ...includedData.map(row => {
-                const adjustedPrice = row.price * 1.10 / 0.9;
-                const description = row.description ? String(row.description).toUpperCase() : '';
-                const remarks = row.remarks ? String(row.remarks).toUpperCase() : '';
-                return [
-                    row.fileName,
-                    description,
-                    row.count,
-                    remarks,
-                    adjustedPrice,
-                    row.count * adjustedPrice
-                ];
-            }),
-            ['', '', '', '', 'TOTAL AMOUNT:', this.finalTotalAmount]
-        ];
-
-        // Create workbook and worksheet
-        const worksheet = XLSX.utils.aoa_to_sheet(worksheetData);
-
-        const headerAddresses = ['A1', 'B1', 'C1', 'D1', 'E1', 'F1'];
-        headerAddresses.forEach(address => {
-            const cell = worksheet[address] as any;
-            if (!cell) {
-                return;
-            }
-            const baseStyle = cell.s ? { ...cell.s } : {};
-            const baseFont = baseStyle.font ? { ...baseStyle.font } : {};
-            cell.s = {
-                ...baseStyle,
-                font: {
-                    ...baseFont,
-                    bold: true,
-                    color: { rgb: 'FFFFFFFF' }
-                },
-                fill: {
-                    patternType: 'solid',
-                    fgColor: { rgb: 'FF4472C4' }
-                },
-                alignment: {
-                    horizontal: 'center',
-                    vertical: 'center'
-                }
-            };
-        });
-
-        // Set column widths
-        worksheet['!cols'] = [
-            { wch: 30 },
-            { wch: 50 },
-            { wch: 10 },
-            { wch: 30 },
-            { wch: 15 },
-            { wch: 15 }
-        ];
-
-        // Format price columns as currency
-        const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:F1');
-        for (let row = 1; row <= range.e.r; row++) {
-            // Format unit price column (column 4, index 4)
-            const unitPriceAddress = XLSX.utils.encode_cell({ r: row, c: 4 });
-            if (worksheet[unitPriceAddress]) {
-                worksheet[unitPriceAddress].z = '"$"#,##0.00';
-            }
-            // Format total price column (column 5, index 5)
-            const totalPriceAddress = XLSX.utils.encode_cell({ r: row, c: 5 });
-            if (worksheet[totalPriceAddress]) {
-                worksheet[totalPriceAddress].z = '"$"#,##0.00';
-            }
-        }
-
-        // Format the total amount row as bold and currency
-        const totalRowIndex = range.e.r;
-        const totalLabelAddress = XLSX.utils.encode_cell({ r: totalRowIndex, c: 4 });
-        const totalAmountAddress = XLSX.utils.encode_cell({ r: totalRowIndex, c: 5 });
-
-        if (worksheet[totalLabelAddress]) {
-            worksheet[totalLabelAddress].s = { font: { bold: true } };
-        }
-        if (worksheet[totalAmountAddress]) {
-            worksheet[totalAmountAddress].z = '"$"#,##0.00';
-            worksheet[totalAmountAddress].s = { font: { bold: true } };
-        }
-
-        this.applyCambriaFontToSheet(worksheet);
-
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, 'Invoice');
-
-        // Generate Excel file
-        const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
-        const blob = new Blob([excelBuffer], {
-            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        });
-
-        // Download file
-        const fileName = `Invoice_${new Date().toISOString().split('T')[0]}.xlsx`;
-        saveAs(blob, fileName);
-
-        this.loggingService.logExport('excel_invoice_generated', {
-            fileName,
-            fileSize: blob.size,
-            itemsIncluded: includedData.length,
-            totalAmount: this.finalTotalAmount
-        }, 'InvoiceComponent');
-    }
-
-    private applyCambriaFontToSheet(worksheet: XLSX.WorkSheet): void {
-        const reference = worksheet['!ref'];
-        if (!reference) {
-            return;
-        }
-
-        const range = XLSX.utils.decode_range(reference);
-        for (let row = range.s.r; row <= range.e.r; row++) {
-            for (let col = range.s.c; col <= range.e.c; col++) {
-                const address = XLSX.utils.encode_cell({ r: row, c: col });
-                const cell = worksheet[address] as any;
-                if (!cell) {
-                    continue;
-                }
-
-                const style = cell.s ? { ...cell.s } : {};
-                const font = style.font ? { ...style.font } : {};
-                cell.s = {
-                    ...style,
-                    font: {
-                        ...font,
-                        name: 'Cambria',
-                        sz: 11
-                    }
-                };
-            }
-        }
-    }
-
-    generateInvoicePDF(): void {
-        this.loggingService.logButtonClick('generate_invoice_pdf', 'InvoiceComponent', {
-            totalItems: this.processedData.length,
-            itemsToInvoice: this.includedItems.length,
-            totalAmount: this.totalAmount,
-            finalAmount: this.finalTotalAmount
-        });
-
-        const includedData = this.processedData.filter(row => row.count > 0);
-
-        if (includedData.length === 0) {
-            this.loggingService.logUserAction('pdf_invoice_generation_failed', {
-                reason: 'no_items_selected'
-            }, 'InvoiceComponent');
-            alert('No items selected for invoice. Please set a count greater than 0 for items you want to invoice.');
-            return;
-        }
-
-        // Create new PDF document
-        const doc = new jsPDF();
-
-        // Set up the document
-        const pageWidth = doc.internal.pageSize.getWidth();
-        const margin = 20;
-        const contentWidth = pageWidth - (margin * 2);
-
-        // Add title
-        doc.setFontSize(24);
-        doc.setFont('helvetica', 'bold');
-        doc.text('INVOICE', pageWidth / 2, 30, { align: 'center' });
-
-        // Add date
-        doc.setFontSize(12);
-        doc.setFont('helvetica', 'normal');
-        const currentDate = new Date().toLocaleDateString();
-        doc.text(`Date: ${currentDate}`, margin, 50);
-
-        // Add invoice details
-        doc.setFontSize(14);
-        doc.setFont('helvetica', 'bold');
-        doc.text('Invoice Details', margin, 70);
-
-        // Add summary information
-        doc.setFontSize(10);
-        doc.setFont('helvetica', 'normal');
-        doc.text(`Total Items: ${this.includedItemsCount}`, margin, 85);
-        doc.text(`Total Amount: ${this.finalTotalAmount.toFixed(2)}`, margin, 95);
-
-        // Create table headers
-        const tableTop = 110;
-        const availableWidth = pageWidth - (margin * 2);
-        const colWidths = [availableWidth * 0.20, availableWidth * 0.25, availableWidth * 0.10, availableWidth * 0.20, availableWidth * 0.125, availableWidth * 0.125];
-        const colPositions = [margin];
-        for (let i = 1; i < colWidths.length; i++) {
-            colPositions.push(colPositions[i - 1] + colWidths[i - 1]);
-        }
-
-        // Table headers
-        doc.setFontSize(10);
-        doc.setFont('helvetica', 'bold');
-        const headers = ['File Name', 'Description', 'Count', 'Remarks', 'Unit Price', 'Total'];
-        headers.forEach((header, index) => {
-            doc.text(header, colPositions[index], tableTop);
-        });
-
-        // Draw header line
-        doc.line(margin, tableTop + 5, pageWidth - margin, tableTop + 5);
-
-        // Add table rows
-        doc.setFont('helvetica', 'normal');
-        let currentY = tableTop + 15;
-
-        includedData.forEach((row, index) => {
-            // Check if we need a new page
-            if (currentY > doc.internal.pageSize.getHeight() - 30) {
-                doc.addPage();
-                currentY = 20;
-            }
-
-            // File name (truncate if too long)
-            const maxFileNameLength = Math.floor(colWidths[0] / 3); // Approximate characters per unit width
-            const fileName = row.fileName.length > maxFileNameLength ? row.fileName.substring(0, maxFileNameLength - 3) + '...' : row.fileName;
-            doc.text(fileName, colPositions[0], currentY);
-
-            // Description (truncate if too long)
-            const maxDescLength = Math.floor(colWidths[1] / 3); // Approximate characters per unit width
-            const description = row.description.length > maxDescLength ? row.description.substring(0, maxDescLength - 3) + '...' : row.description;
-            doc.text(description, colPositions[1], currentY);
-
-            // Count
-            doc.text(row.count.toString(), colPositions[2], currentY);
-
-            // Remarks (truncate if too long)
-            const maxRemarksLength = Math.floor(colWidths[3] / 3); // Approximate characters per unit width
-            const remarks = row.remarks.length > maxRemarksLength ? row.remarks.substring(0, maxRemarksLength - 3) + '...' : row.remarks;
-            doc.text(remarks, colPositions[3], currentY);
-
-            // Unit price (with calculation applied)
-            const adjustedPrice = row.price * 1.10 / 0.9;
-            doc.text(`$${adjustedPrice.toFixed(2)}`, colPositions[4], currentY);
-
-            // Total (with calculation applied)
-            const total = (row.count * adjustedPrice).toFixed(2);
-            doc.text(`$${total}`, colPositions[5], currentY);
-
-            currentY += 10;
-        });
-
-        // Add total line
-        currentY += 10;
-        doc.line(margin, currentY, pageWidth - margin, currentY);
-        currentY += 10;
-
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(12);
-        const totalText = `TOTAL AMOUNT: $${this.finalTotalAmount.toFixed(2)}`;
-        const totalTextWidth = doc.getTextWidth(totalText);
-        const totalX = Math.max(colPositions[4], pageWidth - margin - totalTextWidth);
-        doc.text(totalText, totalX, currentY);
-
-        // Save the PDF
-        const fileName = `Invoice_${new Date().toISOString().split('T')[0]}.pdf`;
-        doc.save(fileName);
-
-        this.loggingService.logExport('pdf_invoice_generated', {
-            fileName,
-            itemsIncluded: includedData.length,
-            totalAmount: this.finalTotalAmount
-        }, 'InvoiceComponent');
-    }
-
     get isExportDisabled(): boolean {
-        // Disable if no company is selected
-        if (!this.selectedBank || this.selectedBank === '') {
-            return true;
-        }
-        // Disable if no items
-        if (!this.invoiceData.items || this.invoiceData.items.length === 0) {
-            return true;
-        }
-        // Disable if category is empty, null, undefined, or 'Blank'
-        if (!this.invoiceData.category || this.invoiceData.category === '' || this.invoiceData.category === 'Blank') {
-            return true;
-        }
-        // Disable if no currency is selected
-        if (!this.selectedCurrency || this.selectedCurrency === null) {
-            return true;
-        }
+        if (!this.selectedBank) return true;
+        if (!this.invoiceData.items || this.invoiceData.items.length === 0) return true;
+        if (!this.invoiceData.category || this.invoiceData.category === 'Blank') return true;
+        if (!this.selectedCurrency) return true;
         return false;
     }
 
@@ -1118,20 +459,15 @@ export class InvoiceComponent implements OnInit {
         });
 
         if (this.invoiceData.items.length === 0) {
-            this.loggingService.logUserAction('excel_export_failed', {
-                reason: 'no_items_in_invoice'
-            }, 'InvoiceComponent');
+            this.loggingService.logUserAction('excel_export_failed', { reason: 'no_items_in_invoice' }, 'InvoiceComponent');
             alert('No items in the invoice to export.');
             return;
         }
 
         try {
-            // Check if split file mode is enabled
             if (!this.splitFileMode) {
-                // Split file mode: Create separate files for Bonded and Provisions
                 await this.exportSplitFiles();
             } else {
-                // One invoice mode: Create single file (existing behavior)
                 await this.exportSingleInvoiceFile(this.invoiceData.items, this.invoiceData.category, false, true);
             }
         } catch (error) {
@@ -1141,43 +477,48 @@ export class InvoiceComponent implements OnInit {
     }
 
     private async exportSplitFiles(): Promise<void> {
-        // Group items by category
-        const bondedItems = this.invoiceData.items.filter(item =>
-            item.tabName === 'BOND'
-        );
-        const provisionsItems = this.invoiceData.items.filter(item =>
-            item.tabName === 'PROVISIONS' || item.tabName === 'FRESH PROVISIONS'
-        );
+        const bondedItems = this.invoiceData.items.filter(item => item.tabName.toUpperCase() === 'BOND');
+        const provisionsItems = this.invoiceData.items.filter(item => {
+            const tab = item.tabName.toUpperCase();
+            return tab === 'PROVISIONS' || tab === 'FRESH PROVISIONS';
+        });
+        const otherItems = this.invoiceData.items.filter(item => {
+            const tab = item.tabName.toUpperCase();
+            return tab !== 'BOND' && tab !== 'PROVISIONS' && tab !== 'FRESH PROVISIONS';
+        });
 
-        // Check if both categories exist
-        const hasBothCategories = bondedItems.length > 0 && provisionsItems.length > 0;
+        // Fall back to a single combined export if items come from non-standard/legacy tabs
+        if (bondedItems.length === 0 && provisionsItems.length === 0 && otherItems.length > 0) {
+            await this.exportSingleInvoiceFile(otherItems, this.invoiceData.category, false, true);
+            return;
+        }
 
-        // Determine which category should receive fees:
-        // - If both exist: fees go to Provisions only
-        // - If only Provisions: fees go to Provisions
-        // - If only Bond: fees go to Bond
-        const provisionsShouldGetFees = provisionsItems.length > 0;
-        const bondShouldGetFees = bondedItems.length > 0 && provisionsItems.length === 0;
+        const mergedProvisions = [...provisionsItems, ...otherItems];
+        const hasBothCategories = bondedItems.length > 0 && mergedProvisions.length > 0;
+        const provisionsShouldGetFees = mergedProvisions.length > 0;
+        const bondShouldGetFees = bondedItems.length > 0 && mergedProvisions.length === 0;
 
-        // Export each category if it has items
         if (bondedItems.length > 0) {
-            // Append "A" to invoice number for bonds if both categories exist
             await this.exportSingleInvoiceFile(bondedItems, 'Bond', hasBothCategories, bondShouldGetFees);
         }
-        if (provisionsItems.length > 0) {
-            await this.exportSingleInvoiceFile(provisionsItems, 'Provisions', false, provisionsShouldGetFees);
+        if (mergedProvisions.length > 0) {
+            await this.exportSingleInvoiceFile(mergedProvisions, 'Provisions', false, provisionsShouldGetFees);
         }
 
-        // Log export
-        const filesCreated = [bondedItems.length > 0, provisionsItems.length > 0].filter(Boolean).length;
+        const filesCreated = [bondedItems.length > 0, mergedProvisions.length > 0].filter(Boolean).length;
         this.loggingService.logExport('excel_invoice_exported_split', {
             filesCreated,
             bondedItems: bondedItems.length,
-            provisionsItems: provisionsItems.length
+            provisionsItems: mergedProvisions.length
         }, 'InvoiceComponent');
     }
 
-    private async exportSingleInvoiceFile(items: InvoiceItem[], categoryOverride?: string, appendAtoInvoiceNumber?: boolean, includeFees: boolean = true): Promise<void> {
+    private async exportSingleInvoiceFile(
+        items: InvoiceItem[],
+        categoryOverride?: string,
+        appendAtoInvoiceNumber?: boolean,
+        includeFees = true
+    ): Promise<void> {
         const bank = this.selectedBank;
         if (bank !== 'US' && bank !== 'UK' && bank !== 'EOS') {
             this.loggingService.logError(new Error(`Invalid bank selection: ${bank}`), 'excel_export', 'InvoiceComponent');
@@ -1197,10 +538,8 @@ export class InvoiceComponent implements OnInit {
         const categoryTotal = (itemsSubtotal - discountAmount) + feesTotal;
         const categoryToUse = categoryOverride || this.invoiceData.category;
 
-        const workbookData = { ...this.invoiceData, items };
-
         const options: InvoiceWorkbookOptions = {
-            data: workbookData,
+            data: { ...this.invoiceData, items },
             selectedBank: bank,
             primaryCurrency: this.primaryCurrency,
             categoryOverride,
@@ -1212,7 +551,7 @@ export class InvoiceComponent implements OnInit {
 
         try {
             const { blob, fileName } = await buildInvoiceStyleWorkbook(options);
-            saveAs(blob, fileName);
+            downloadBlob(blob, fileName);
 
             this.loggingService.logExport('excel_invoice_exported', {
                 fileName,

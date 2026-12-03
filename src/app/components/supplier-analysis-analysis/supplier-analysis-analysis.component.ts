@@ -1,13 +1,13 @@
-import { Component, OnInit, OnDestroy } from '@angular/core';
+import { Component, OnInit, DestroyRef, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { SupplierAnalysisService, ExcelRowData, SupplierAnalysisFileInfo, SupplierAnalysisFileSet } from '../../services/supplier-analysis.service';
-import { LoggingService } from '../../services/logging.service';
-import { Subscription } from 'rxjs';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import * as ExcelJS from 'exceljs';
-import { saveAs } from 'file-saver';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
+import { SupplierAnalysisService, ExcelRowData, SupplierAnalysisFileInfo } from '../../services/supplier-analysis.service';
+import { LoggingService } from '../../services/logging.service';
+import { downloadBlob } from '../../utils/file.utils';
 
 interface AnalysisSet {
     id: number;
@@ -17,8 +17,8 @@ interface AnalysisSet {
     supplierQuotationData: ExcelRowData[][];
     invoiceHeaders: string[];
     supplierQuotationHeaders: string[][];
+    cachedFilteredHeaders: string[][];
     rowCountsMatch: boolean;
-    exportFileName: string;
     invoiceLabel: string;
     tableExpanded: boolean;
 }
@@ -28,37 +28,33 @@ interface AnalysisSet {
     standalone: true,
     imports: [CommonModule, FormsModule],
     templateUrl: './supplier-analysis-analysis.component.html',
-    styleUrls: ['./supplier-analysis-analysis.component.scss']
+    styleUrl: './supplier-analysis-analysis.component.scss'
 })
-export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
+export class SupplierAnalysisAnalysisComponent implements OnInit {
+    private readonly supplierAnalysisService = inject(SupplierAnalysisService);
+    private readonly loggingService = inject(LoggingService);
+    private readonly destroyRef = inject(DestroyRef);
+
     analysisSets: AnalysisSet[] = [];
     isLoading = false;
-    exportFileName: string = '';
-    private filesSubscription?: Subscription;
+    exportFileName = '';
+    private loadToken = 0;
 
-    constructor(
-        private supplierAnalysisService: SupplierAnalysisService,
-        private loggingService: LoggingService
-    ) { }
-
-    async ngOnInit(): Promise<void> {
+    ngOnInit(): void {
         this.updateExportFileName();
-        await this.loadData();
 
-        this.filesSubscription = this.supplierAnalysisService.fileSets$.subscribe(async () => {
-            await this.loadData();
-        });
-    }
-
-    ngOnDestroy(): void {
-        if (this.filesSubscription) {
-            this.filesSubscription.unsubscribe();
-        }
+        // BehaviorSubject replays immediately, avoiding duplicate initial loadData()
+        this.supplierAnalysisService.fileSets$
+            .pipe(takeUntilDestroyed(this.destroyRef))
+            .subscribe(() => {
+                void this.loadData();
+            });
     }
 
     async loadData(): Promise<void> {
+        const currentToken = ++this.loadToken;
         this.isLoading = true;
-        this.analysisSets = [];
+        const builtSets: AnalysisSet[] = [];
 
         const fileSets = this.supplierAnalysisService.getFileSets();
 
@@ -80,8 +76,8 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                 supplierQuotationData: [],
                 invoiceHeaders: [],
                 supplierQuotationHeaders: [],
+                cachedFilteredHeaders: [],
                 rowCountsMatch,
-                exportFileName: '',
                 invoiceLabel: '',
                 tableExpanded: false
             };
@@ -106,14 +102,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                                 headerLower.includes('description') || headerLower.includes('remark') || headerLower.includes('unit') ||
                                 headerLower.includes('price') || headerLower.includes('total') ||
                                 headerLower.includes('qty') || headerLower.includes('quantity');
-                        });
-
-                        // Check if Remark, Unit and Quantity columns exist, if not add them
-                        const hasRemark = filteredHeaders.some(h => h.toLowerCase().trim().includes('remark'));
-                        const hasUnit = filteredHeaders.some(h => h.toLowerCase().trim().includes('unit'));
-                        const hasQty = filteredHeaders.some(h => {
-                            const hLower = h.toLowerCase().trim();
-                            return hLower === 'qty' || hLower === 'quantity' || hLower.includes('qty') || hLower.includes('quantity');
                         });
 
                         // Insert missing columns in the expected order: Description, Remark, Unit, Quantity, Price, Total
@@ -194,23 +182,27 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                         }
 
                         analysisSet.invoiceLabel = label;
-                        analysisSet.exportFileName = `_OUTPUT ${nameWithoutExt}`;
-                    } else {
-                        analysisSet.exportFileName = `_OUTPUT Invoice Set ${fileSet.id}`;
                     }
 
-                    this.analysisSets.push(analysisSet);
+                    analysisSet.cachedFilteredHeaders = analysisSet.supplierQuotationHeaders.map(
+                        (headers, idx) => this.computeFilteredHeaders(analysisSet, idx, headers)
+                    );
+
+                    builtSets.push(analysisSet);
 
                 } catch (error) {
                     this.loggingService.logError(error as Error, 'data_extraction_error', 'SupplierAnalysisAnalysisComponent', { setId: fileSet.id });
                 }
             } else if (allFiles.length > 0) {
-                this.analysisSets.push(analysisSet);
+                builtSets.push(analysisSet);
             }
         }
 
-        this.updateExportFileName();
-        this.isLoading = false;
+        if (currentToken === this.loadToken) {
+            this.analysisSets = builtSets;
+            this.updateExportFileName();
+            this.isLoading = false;
+        }
     }
 
     updateExportFileName(): void {
@@ -482,24 +474,22 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
         return false;
     }
 
-    getFilteredHeaders(set: AnalysisSet, fileIndex: number, headers: string[]): string[] {
+    private computeFilteredHeaders(set: AnalysisSet, fileIndex: number, headers: string[]): string[] {
         return headers.filter(header => {
             const headerLower = header.toLowerCase().trim();
 
-            // Always include Remark, Unit and Quantity columns (even if empty)
             if (headerLower.includes('remark') || headerLower === 'remark') return true;
             if (headerLower.includes('unit') || headerLower === 'unit') return true;
             if (headerLower.includes('qty') || headerLower === 'qty' ||
                 headerLower.includes('quantity') || headerLower === 'quantity') return true;
 
-            // For other columns, use existing logic
             if (!this.isDescriptionRemarkUnitOrQtyColumn(header)) return true;
             return this.hasColumnDifferences(set, fileIndex, header);
         });
     }
 
-    private getFilteredHeadersForExport(set: AnalysisSet, fileIndex: number, headers: string[]): string[] {
-        return this.getFilteredHeaders(set, fileIndex, headers);
+    getFilteredHeaders(set: AnalysisSet, fileIndex: number, headers: string[]): string[] {
+        return set.cachedFilteredHeaders[fileIndex] ?? this.computeFilteredHeaders(set, fileIndex, headers);
     }
 
     async exportToExcel(): Promise<void> {
@@ -518,6 +508,9 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
         try {
             const templatePath = 'assets/templates/supplier-analysis-macros.xlsm';
             const templateResponse = await fetch(templatePath);
+            if (!templateResponse.ok) {
+                throw new Error(`Failed to load macro template (${templateResponse.status})`);
+            }
             const templateBuffer = await templateResponse.arrayBuffer();
 
             // 1. Extract macro parts from the template manually to ensure we have them
@@ -601,7 +594,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
             }
 
             const allSpacingColumns: number[] = [];
-            const supplierQtyPriceAndTotalColumns: Set<number> = new Set(); // Track Qty, Price and Total columns in Supplier Quotation sections
             const allSupplierPriceColumns: Set<number> = new Set(); // Track all Price columns in Supplier Quotation sections
             const allSupplierTotalColumns: Set<number> = new Set(); // Track all Total columns in Supplier Quotation sections
 
@@ -610,7 +602,7 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                 const filteredSupplierQuotationHeaders: string[][] = [];
                 for (let fileIndex = 0; fileIndex < set.supplierQuotationHeaders.length; fileIndex++) {
                     filteredSupplierQuotationHeaders.push(
-                        this.getFilteredHeadersForExport(set, fileIndex, set.supplierQuotationHeaders[fileIndex])
+                        this.getFilteredHeaders(set, fileIndex, set.supplierQuotationHeaders[fileIndex])
                     );
                 }
 
@@ -667,12 +659,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                         cell.font = { name: 'Cambria', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
                         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4472C4' } }; // Blue instead of Orange
 
-                        // Track Qty, Price and Total columns in first header row
-                        if (headerLower === 'qty' || headerLower === 'quantity' || headerLower.includes('qty') || headerLower.includes('quantity') ||
-                            headerLower.includes('price') || headerLower.includes('total')) {
-                            supplierQtyPriceAndTotalColumns.add(col + j);
-                        }
-
                         if (set.supplierQuotationFiles[i].discount !== undefined &&
                             set.supplierQuotationFiles[i].discount !== 0 &&
                             (headerLower === 'price' || headerLower.includes('price'))) {
@@ -720,17 +706,12 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                         if (headerLower === 'qty' || headerLower === 'quantity' || headerLower.includes('qty') || headerLower.includes('quantity') ||
                             headerLower.includes('price') || headerLower.includes('total')) {
                             cell.alignment = { horizontal: 'center', vertical: 'middle' };
-                            // Track Qty, Price and Total columns in headers
-                            supplierQtyPriceAndTotalColumns.add(col);
                         }
                         col++;
                     }
                     if (fileIndex < filteredSupplierQuotationHeaders.length - 1) col += 2;
                 }
                 currentRow++;
-
-                const priceHighlightStats = new Map<number, { count: number, sum: number }>();
-                const priceNonBestStats = new Map<number, { count: number, sum: number }>();
 
                 // Matrix Stats: WinnerFileIndex -> TargetFileIndex -> Stats
                 const matrixStats = new Map<number, Map<number, { count: number, sum: number }>>();
@@ -885,9 +866,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
 
                             if (headerLower === 'qty' || headerLower === 'quantity' || headerLower.includes('qty') || headerLower.includes('quantity') ||
                                 headerLower.includes('price') || headerLower.includes('total')) {
-                                // Track this column for auto-fitting
-                                supplierQtyPriceAndTotalColumns.add(col);
-
                                 // For Total column, use formula: Invoice Qty * Supplier Price
                                 // Do not include formula for blank Supplier Quotation files
                                 if (headerLower.includes('total') && !isBlankFile && invoiceQtyCol !== null && supplierPriceCols.has(fileIndex)) {
@@ -957,10 +935,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                                 // Only highlight if value equals minPrice and is greater than 0
                                 if (entry.value === minPrice && entry.value > 0) {
                                     winningFileIndices.add(entry.fileIndex);
-                                    const stats = priceHighlightStats.get(entry.col) || { count: 0, sum: 0 };
-                                    stats.count++;
-                                    stats.sum += entry.value;
-                                    priceHighlightStats.set(entry.col, stats);
 
                                     const highlightFill: ExcelJS.Fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: minEntries.length > 1 ? 'FFC6EFCE' : 'FFFFFF00' } };
                                     cell.fill = highlightFill;
@@ -973,12 +947,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                                         totalCell.fill = highlightFill;
                                         totalCell.font = { name: 'Cambria', size: 11, bold: true };
                                     }
-
-                                } else {
-                                    const stats = priceNonBestStats.get(entry.col) || { count: 0, sum: 0 };
-                                    stats.count++;
-                                    stats.sum += entry.value;
-                                    priceNonBestStats.set(entry.col, stats);
                                 }
                             }
 
@@ -1010,11 +978,7 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                 const totalRow = currentRow + 3;
                 const totalRowObj = worksheet.getRow(totalRow);
                 let checkCol = 1;
-                const startCol = 1;
                 let endCol = 1;
-
-                // Track all cells that have content in the total row for border application
-                const totalRowCellsWithContent: number[] = [];
 
                 for (const header of invoiceHeadersLimited) {
                     const hLower = header.toLowerCase().trim();
@@ -1023,7 +987,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                         labelCell.value = 'TOTAL SUM';
                         labelCell.font = { name: 'Cambria', size: 11, bold: true };
                         labelCell.alignment = { horizontal: 'right' };
-                        totalRowCellsWithContent.push(checkCol);
                     }
                     if (hLower.includes('total')) {
                         const sumCell = totalRowObj.getCell(checkCol);
@@ -1033,7 +996,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                         sumCell.value = { formula: `SUM(${rangeStart}:${rangeEnd})` };
                         sumCell.numFmt = '$#,##0.00';
                         sumCell.font = { name: 'Cambria', size: 11, bold: true };
-                        totalRowCellsWithContent.push(checkCol);
                     }
                     checkCol++;
                     endCol = checkCol - 1;
@@ -1046,19 +1008,14 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                     for (const header of filteredSupplierQuotationHeaders[fileIndex]) {
                         const hLower = header.toLowerCase().trim();
                         if (hLower.includes('price')) {
-                            // Only show TOTAL SUM label if not a blank file
                             if (!isBlankFile) {
                                 const labelCell = totalRowObj.getCell(checkCol);
                                 labelCell.value = 'TOTAL SUM';
                                 labelCell.font = { name: 'Cambria', size: 11, bold: true };
                                 labelCell.alignment = { horizontal: 'right' };
-                                totalRowCellsWithContent.push(checkCol);
                             }
-
-                            // Matrix stats will be written after this loop
                         }
                         if (hLower.includes('total')) {
-                            // Only calculate and show total sum if not a blank file
                             if (!isBlankFile) {
                                 const sumCell = totalRowObj.getCell(checkCol);
                                 const colLetter = worksheet.getColumn(checkCol).letter;
@@ -1067,7 +1024,6 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                                 sumCell.value = { formula: `SUM(${rangeStart}:${rangeEnd})` };
                                 sumCell.numFmt = '$#,##0.00';
                                 sumCell.font = { name: 'Cambria', size: 11, bold: true };
-                                totalRowCellsWithContent.push(checkCol);
                             }
                         }
                         checkCol++;
@@ -1344,14 +1300,15 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
 
                 matrixStartRow++;
 
-                allSpacingColumns.push(8, 9);
-                let spacerCol = 9;
+                const firstSpacerCol = set.invoiceHeaders.length + 1;
+                allSpacingColumns.push(firstSpacerCol, firstSpacerCol + 1);
+                let spacerCol = firstSpacerCol + 1;
                 for (let i = 0; i < filteredSupplierQuotationHeaders.length - 1; i++) {
                     spacerCol += filteredSupplierQuotationHeaders[i].length;
                     allSpacingColumns.push(spacerCol + 1, spacerCol + 2);
                     spacerCol += 2;
                 }
-                currentRow += 25;
+                currentRow = Math.max(currentRow + 25, summarySectionStartRow + totalRows + 4);
             }
 
             worksheet.getColumn(1).width = 56 / 7;
@@ -1543,7 +1500,7 @@ export class SupplierAnalysisAnalysisComponent implements OnInit, OnDestroy {
                 fileName += '.xlsm';
             }
 
-            saveAs(blob, fileName);
+            downloadBlob(blob, fileName);
 
             this.loggingService.logExport('excel_exported', { fileName, fileSize: blob.size }, 'SupplierAnalysisAnalysisComponent');
         } catch (error) {

@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import { BehaviorSubject, Observable } from 'rxjs';
 import * as XLSX from 'xlsx';
+import { isValidCellReference } from '../utils/file.utils';
 
 export interface SupplierAnalysisFileInfo {
     fileName: string;
@@ -42,154 +43,123 @@ export class SupplierAnalysisService {
     getFileSets(): SupplierAnalysisFileSet[] {
         return this.fileSetsSubject.value;
     }
-    
+
     updateFileSet(id: number, files: SupplierAnalysisFileInfo[]): void {
         const currentSets = this.getFileSets();
         const existingSetIndex = currentSets.findIndex(s => s.id === id);
-        
+
         let newSets: SupplierAnalysisFileSet[];
-        
         if (existingSetIndex !== -1) {
             newSets = [...currentSets];
             newSets[existingSetIndex] = { ...newSets[existingSetIndex], files };
         } else {
             newSets = [...currentSets, { id, files }];
         }
-        
+
         this.fileSetsSubject.next(newSets);
     }
-    
+
     removeFileSet(id: number): void {
         const currentSets = this.getFileSets();
-        const newSets = currentSets.filter(s => s.id !== id);
-        this.fileSetsSubject.next(newSets);
+        this.fileSetsSubject.next(currentSets.filter(s => s.id !== id));
     }
 
-    // Deprecated methods for backward compatibility during refactor (or removal if I update everything at once)
-    // I will remove them and fix the components immediately.
-
     async extractDataFromFile(fileInfo: SupplierAnalysisFileInfo): Promise<{ headers: string[]; rows: ExcelRowData[] }> {
-        // Handle blank files
         if (fileInfo.isBlank || !fileInfo.file) {
             const blankHeaders = ['Description', 'Price', 'Total'];
             const blankRows: ExcelRowData[] = [];
             for (let i = 0; i < fileInfo.rowCount; i++) {
                 const blankRow: ExcelRowData = {};
-                blankHeaders.forEach(header => blankRow[header] = '');
+                blankHeaders.forEach(header => (blankRow[header] = ''));
                 blankRows.push(blankRow);
             }
-            return Promise.resolve({ headers: blankHeaders, rows: blankRows });
+            return { headers: blankHeaders, rows: blankRows };
         }
 
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader();
+        const buffer = await fileInfo.file.arrayBuffer();
+        const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[firstSheetName];
+        if (!worksheet) {
+            return { headers: [], rows: [] };
+        }
 
-            reader.onload = (e: any) => {
-                try {
-                    const data = new Uint8Array(e.target.result);
-                    const workbook = XLSX.read(data, { type: 'array' });
-                    const firstSheetName = workbook.SheetNames[0];
-                    const worksheet = workbook.Sheets[firstSheetName];
-
-                    const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                    let topLeftCellRef;
-                    try {
-                        topLeftCellRef = XLSX.utils.decode_cell(fileInfo.topLeftCell);
-                    } catch (e) {
-                         // Fallback if cell is invalid
-                         topLeftCellRef = { c: 0, r: 0 };
-                    }
-
-                    // Extract headers
-                    const headers: string[] = [];
-                    for (let col = range.s.c; col <= range.e.c; col++) {
-                        const headerAddress = XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col });
-                        const headerCell = worksheet[headerAddress];
-                        headers.push(headerCell && headerCell.v ? String(headerCell.v) : `Column ${col + 1}`);
-                    }
-
-                    // Extract data rows
-                    const rows: ExcelRowData[] = [];
-                    for (let row = topLeftCellRef.r + 1; row <= range.e.r; row++) {
-                        // Check if row has data
-                        let hasData = false;
-                        const rowData: ExcelRowData = {};
-
-                        for (let col = range.s.c; col <= range.e.c; col++) {
-                            const cellAddress = XLSX.utils.encode_cell({ r: row, c: col });
-                            const cell = worksheet[cellAddress];
-                            const value = cell && cell.v !== null && cell.v !== undefined ? cell.v : '';
-                            
-                            if (value !== '' && String(value).trim() !== '') {
-                                hasData = true;
-                            }
-                            
-                            const headerName = headers[col - range.s.c];
-                            let finalValue = value;
-
-                            const headerLower = headerName.toLowerCase().trim();
-                            const isPriceColumn = headerLower === 'price' || headerLower.includes('price');
-
-                            // Apply discount to Price column
-                            if (fileInfo.discount !== undefined && fileInfo.discount !== 0) {
-                                if (isPriceColumn) {
-                                    if (typeof value === 'number') {
-                                        finalValue = value * (1 - fileInfo.discount);
-                                    } else if (!isNaN(Number(value)) && String(value).trim() !== '') {
-                                        finalValue = Number(value) * (1 - fileInfo.discount);
-                                    }
-                                }
-                            }
-
-                            rowData[headerName] = finalValue;
-                        }
-
-                        if (hasData) {
-                            // Recalculate Total = Qty * Price
-                            let qtyKey: string | undefined;
-                            let priceKey: string | undefined;
-                            let totalKey: string | undefined;
-
-                            for (const key of Object.keys(rowData)) {
-                                const keyLower = key.toLowerCase().trim();
-                                if (keyLower === 'qty' || keyLower === 'quantity') {
-                                    qtyKey = key;
-                                } else if (keyLower === 'price' || keyLower.includes('price')) {
-                                    priceKey = key;
-                                } else if (keyLower === 'total' || keyLower.includes('total')) {
-                                    totalKey = key;
-                                }
-                            }
-
-                            if (qtyKey && priceKey && totalKey) {
-                                const qty = Number(rowData[qtyKey]);
-                                const price = Number(rowData[priceKey]);
-                                
-                                if (!isNaN(qty) && !isNaN(price)) {
-                                    rowData[totalKey] = qty * price;
-                                }
-                            }
-
-                            rows.push(rowData);
-                        } else {
-                            // Stop if we hit an empty row
-                            break;
-                        }
-                    }
-
-                    resolve({ headers, rows });
-                } catch (error) {
-                    reject(error);
-                }
-            };
-
-            reader.onerror = () => {
-                reject(new Error('File reading error'));
-            };
-
-            if (fileInfo.file) {
-                reader.readAsArrayBuffer(fileInfo.file);
+        const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
+        let topLeftCellRef: XLSX.CellAddress = { c: 0, r: 0 };
+        if (isValidCellReference(fileInfo.topLeftCell)) {
+            try {
+                topLeftCellRef = XLSX.utils.decode_cell(fileInfo.topLeftCell.toUpperCase());
+            } catch {
+                topLeftCellRef = { c: 0, r: 0 };
             }
-        });
+        }
+
+        const headers: string[] = [];
+        for (let col = range.s.c; col <= range.e.c; col++) {
+            const headerCell = worksheet[XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col })];
+            headers.push(headerCell && headerCell.v ? String(headerCell.v) : `Column ${col + 1}`);
+        }
+
+        const rows: ExcelRowData[] = [];
+        for (let row = topLeftCellRef.r + 1; row <= range.e.r; row++) {
+            let hasData = false;
+            const rowData: ExcelRowData = {};
+
+            for (let col = range.s.c; col <= range.e.c; col++) {
+                const cell = worksheet[XLSX.utils.encode_cell({ r: row, c: col })];
+                const value = cell && cell.v !== null && cell.v !== undefined ? cell.v : '';
+
+                if (value !== '' && String(value).trim() !== '') {
+                    hasData = true;
+                }
+
+                const headerName = headers[col - range.s.c];
+                let finalValue = value;
+
+                const headerLower = headerName.toLowerCase().trim();
+                const isPriceColumn = headerLower === 'price' || headerLower.includes('price');
+
+                if (fileInfo.discount !== undefined && fileInfo.discount !== 0 && isPriceColumn) {
+                    if (typeof value === 'number') {
+                        finalValue = value * (1 - fileInfo.discount);
+                    } else if (!Number.isNaN(Number(value)) && String(value).trim() !== '') {
+                        finalValue = Number(value) * (1 - fileInfo.discount);
+                    }
+                }
+
+                rowData[headerName] = finalValue;
+            }
+
+            if (hasData) {
+                let qtyKey: string | undefined;
+                let priceKey: string | undefined;
+                let totalKey: string | undefined;
+
+                for (const key of Object.keys(rowData)) {
+                    const keyLower = key.toLowerCase().trim();
+                    if (keyLower === 'qty' || keyLower === 'quantity') {
+                        qtyKey = key;
+                    } else if (keyLower === 'price' || keyLower.includes('price')) {
+                        priceKey = key;
+                    } else if (keyLower === 'total' || keyLower.includes('total')) {
+                        totalKey = key;
+                    }
+                }
+
+                if (qtyKey && priceKey && totalKey) {
+                    const qty = Number(rowData[qtyKey]);
+                    const price = Number(rowData[priceKey]);
+                    if (!Number.isNaN(qty) && !Number.isNaN(price)) {
+                        rowData[totalKey] = qty * price;
+                    }
+                }
+
+                rows.push(rowData);
+            } else {
+                break;
+            }
+        }
+
+        return { headers, rows };
     }
 }

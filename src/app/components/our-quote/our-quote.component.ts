@@ -1,32 +1,26 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, inject } from '@angular/core';
 import { CommonModule, CurrencyPipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { CurrencyCode, ProposalItem, ProposalTable, RfqData, RfqStateService } from '../../services/rfq-state.service';
+import { ProposalTable, RfqData, RfqStateService } from '../../services/rfq-state.service';
+import { CURRENCY_OPTIONS, CurrencyCode, parseNumericValue } from '../../utils/currency.utils';
 
 @Component({
     selector: 'app-our-quote',
     standalone: true,
     imports: [CommonModule, FormsModule],
     templateUrl: './our-quote.component.html',
-    styleUrls: ['./our-quote.component.scss'],
+    styleUrl: './our-quote.component.scss',
     providers: [CurrencyPipe]
 })
 export class OurQuoteComponent implements OnInit {
+    readonly rfqState = inject(RfqStateService);
+    private readonly currencyPipe = inject(CurrencyPipe);
+
     public rfqData: RfqData;
     exportFileName = '';
-    readonly currencyOptions: Array<{ code: CurrencyCode; label: string }> = [
-        { code: 'GBP', label: 'GBP (£)' },
-        { code: 'EUR', label: 'EUR (€)' },
-        { code: 'AUD', label: 'AUD (A$)' },
-        { code: 'NZD', label: 'NZD (NZ$)' },
-        { code: 'USD', label: 'USD ($)' },
-        { code: 'CAD', label: 'CAD (C$)' },
-        { code: 'SGD', label: 'SGD (S$)' }
-    ];
-    private selectedCompanyInternal: ('HI US' | 'HI UK' | 'EOS') | null = null;
-    private selectedCurrencyInternal: CurrencyCode | null = null;
+    readonly currencyOptions = CURRENCY_OPTIONS;
 
-    constructor(public rfqState: RfqStateService, private currencyPipe: CurrencyPipe) {
+    constructor() {
         this.rfqData = this.rfqState.rfqData;
         this.exportFileName = this.rfqState.getProposalExportFileName();
     }
@@ -40,31 +34,29 @@ export class OurQuoteComponent implements OnInit {
     }
 
     get selectedCompany(): ('HI US' | 'HI UK' | 'EOS') | null {
-        return this.selectedCompanyInternal;
+        return this.rfqState.selectedCompany;
     }
 
     set selectedCompany(value: ('HI US' | 'HI UK' | 'EOS') | null) {
-        if (this.selectedCompanyInternal === value) {
+        if (this.rfqState.selectedCompany === value) {
             return;
         }
-        this.selectedCompanyInternal = value;
         if (value) {
             this.onCompanyChange(value);
+        } else {
+            this.rfqState.selectedCompany = null;
         }
     }
 
     get selectedCurrency(): CurrencyCode | null {
-        return this.selectedCurrencyInternal;
+        return this.rfqState.selectedCurrency;
     }
 
     set selectedCurrency(value: CurrencyCode | null) {
-        if (this.selectedCurrencyInternal === value) {
+        if (this.rfqState.selectedCurrency === value) {
             return;
         }
-        this.selectedCurrencyInternal = value;
-        if (value) {
-            this.rfqState.setSelectedCurrency(value);
-        }
+        this.rfqState.setSelectedCurrency(value);
     }
 
     get isProcessing(): boolean {
@@ -84,8 +76,6 @@ export class OurQuoteComponent implements OnInit {
     }
 
     onExportFileNameChange(): void {
-        // Allow manual override but keep value in sync for potential future use.
-        this.exportFileName = (this.exportFileName || '').trim();
         this.rfqState.setProposalExportFileName(this.exportFileName);
     }
 
@@ -99,12 +89,8 @@ export class OurQuoteComponent implements OnInit {
         this.updateExportFileName();
     }
 
-    canCreateRFQs(): boolean {
-        return this.rfqState.canCreateRFQs();
-    }
-
     createRFQs(): void {
-        this.rfqState.createRFQs();
+        void this.rfqState.createRFQs();
     }
 
     onProposalDetailChange(): void {
@@ -113,10 +99,6 @@ export class OurQuoteComponent implements OnInit {
 
     onTableCategoryChange(table: ProposalTable): void {
         this.rfqState.updateTableCategory(table.fileName, table.tabName, table.category);
-    }
-
-    get proposalItems(): ProposalItem[] {
-        return this.rfqState.proposalItems;
     }
 
     get proposalTables(): ProposalTable[] {
@@ -128,12 +110,9 @@ export class OurQuoteComponent implements OnInit {
     }
 
     formatCurrency(value?: string | number | null): string {
-        const numericValue = this.parseNumericValue(value);
+        const numericValue = parseNumericValue(value);
         if (numericValue === null) {
-            if (typeof value === 'string') {
-                return value;
-            }
-            return '';
+            return typeof value === 'string' ? value : '';
         }
 
         if (!this.selectedCurrency) {
@@ -156,20 +135,17 @@ export class OurQuoteComponent implements OnInit {
             parts.push(companyLabel);
         }
 
-        const vesselSegment = this.buildInvoiceDetailSegment('Vessel', this.rfqData.vessel);
+        const vesselSegment = this.rfqData.vessel?.trim();
         if (vesselSegment) {
             parts.push(vesselSegment);
         }
 
-        const portSegment = this.buildInvoiceDetailSegment('Port', this.rfqData.port);
+        const portSegment = this.rfqData.port?.trim();
         if (portSegment) {
             parts.push(portSegment);
         }
 
-        const categorySegment = '<category>';
-        if (categorySegment) {
-            parts.push(categorySegment);
-        }
+        parts.push('<category>');
 
         this.exportFileName = parts.filter(Boolean).join(' ');
         this.rfqState.setProposalExportFileName(this.exportFileName);
@@ -186,50 +162,4 @@ export class OurQuoteComponent implements OnInit {
                 return '';
         }
     }
-
-    private buildInvoiceDetailSegment(_label: string, value?: string): string {
-        const trimmedValue = value?.trim();
-        if (!trimmedValue) {
-            return '';
-        }
-        return trimmedValue;
-    }
-
-    private parseNumericValue(value: string | number | null | undefined): number | null {
-        if (value === undefined || value === null) {
-            return null;
-        }
-
-        if (typeof value === 'number') {
-            return Number.isFinite(value) ? value : null;
-        }
-
-        const trimmed = value.trim();
-        if (!trimmed) {
-            return null;
-        }
-
-        let cleaned = trimmed.replace(/NZ\$/gi, '');
-        cleaned = cleaned.replace(/A\$/gi, '');
-        cleaned = cleaned.replace(/C\$/gi, '');
-        cleaned = cleaned.replace(/S\$/gi, '');
-        cleaned = cleaned.replace(/[€£$,]/g, '');
-        cleaned = cleaned.replace(/GBP/gi, '');
-        cleaned = cleaned.replace(/USD/gi, '');
-        cleaned = cleaned.replace(/NZD/gi, '');
-        cleaned = cleaned.replace(/AUD/gi, '');
-        cleaned = cleaned.replace(/CAD/gi, '');
-        cleaned = cleaned.replace(/SGD/gi, '');
-        cleaned = cleaned.trim();
-
-        if (!cleaned) {
-            return null;
-        }
-
-        const parsed = parseFloat(cleaned);
-        return Number.isNaN(parsed) ? null : parsed;
-    }
-
 }
-
-

@@ -1,16 +1,33 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Allow read/write access to application logs
-    // In production, you should implement proper authentication
-    match /application_logs/{document} {
-      allow read, write: if true;
+    // Application audit logs:
+    // - Clients may only create schema-validated log entries (append-only).
+    // - Clients may never modify or delete logs; cleanup runs via Cloud Functions Admin SDK.
+    // - NOTE: Once Firebase Authentication is enabled for admin users, change `allow read: if true`
+    //   to `allow read: if request.auth != null && request.auth.token.admin == true;`
+    match /application_logs/{logId} {
+      allow read: if true;
+      allow create: if request.resource.data.keys().hasAll([
+            'timestamp', 'level', 'category', 'action', 'component', 'sessionId'
+          ])
+          && request.resource.data.timestamp is timestamp
+          && request.resource.data.level in ['info', 'warn', 'error', 'debug']
+          && request.resource.data.category in [
+            'user_action', 'file_upload', 'data_processing', 'export', 'error', 'system'
+          ]
+          && request.resource.data.action is string
+          && request.resource.data.action.size() <= 200
+          && request.resource.data.component is string
+          && request.resource.data.component.size() <= 100
+          && request.resource.data.sessionId is string
+          && request.resource.data.sessionId.size() <= 120;
+      allow update, delete: if false;
     }
-    
-    // Allow read/write access to any other collections for this application
-    // This is permissive for development - restrict in production
+
+    // Deny access to all other collections by default
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }

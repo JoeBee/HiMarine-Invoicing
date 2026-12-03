@@ -1,4 +1,5 @@
 import { Routes } from '@angular/router';
+import { historyAccessGuard } from './guards/history-access.guard';
 
 export const routes: Routes = [
     {
@@ -18,6 +19,7 @@ export const routes: Routes = [
     },
     {
         path: 'history',
+        canActivate: [historyAccessGuard],
         loadComponent: () => import('./components/history/history.component').then(m => m.HistoryComponent)
     },
     {
@@ -66,6 +68,9 @@ export const routes: Routes = [
     {
         path: 'supplier-analysis/analysis',
         loadComponent: () => import('./components/supplier-analysis-analysis/supplier-analysis-analysis.component').then(m => m.SupplierAnalysisAnalysisComponent)
+    },
+    {
+        path: '**',
+        redirectTo: '/rfq/captains-request'
     }
 ];
-

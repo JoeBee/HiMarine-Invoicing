@@ -1,22 +1,25 @@
-import { Component, OnInit, OnDestroy } from '@angular/core';
-import { CommonModule } from '@angular/common';
+import { Component, OnInit, OnDestroy, inject } from '@angular/core';
+
 import { FormsModule } from '@angular/forms';
 import { LoggingService, LogEntry } from '../../services/logging.service';
+import { getLocalTodayIsoDate, parseLocalIsoDate } from '../../utils/date.utils';
+import { downloadBlob } from '../../utils/file.utils';
 
 @Component({
     selector: 'app-history',
     standalone: true,
-    imports: [CommonModule, FormsModule],
+    imports: [FormsModule],
     templateUrl: './history.component.html',
-    styleUrls: ['./history.component.scss']
+    styleUrl: './history.component.scss'
 })
 export class HistoryComponent implements OnInit, OnDestroy {
+    private readonly loggingService = inject(LoggingService);
+
     logs: LogEntry[] = [];
     filteredLogs: LogEntry[] = [];
     isLoading = false;
     error: string | null = null;
 
-    // Filter properties
     selectedCategory = '';
     selectedLevel = '';
     selectedComponent = '';
@@ -25,12 +28,8 @@ export class HistoryComponent implements OnInit, OnDestroy {
     selectedLanguage = '';
     selectedAdmin = '';
     searchText = '';
-    dateRange = {
-        start: '',
-        end: ''
-    };
+    dateRange = { start: '', end: '' };
 
-    // Available filter options
     categories: string[] = [];
     levels: string[] = ['info', 'warn', 'error', 'debug'];
     components: string[] = [];
@@ -38,26 +37,26 @@ export class HistoryComponent implements OnInit, OnDestroy {
     timezones: string[] = [];
     languages: string[] = [];
 
-    // Pagination
     currentPage = 1;
     itemsPerPage = 50;
     totalPages = 1;
 
-    // User IP address
-    userIpAddress: string = 'Loading...';
-    private ipUpdateInterval: any;
-
-    constructor(private loggingService: LoggingService) { }
+    userIpAddress = 'Loading...';
+    private ipUpdateInterval: ReturnType<typeof setInterval> | null = null;
 
     ngOnInit(): void {
-        this.loadLogs();
-        
-        // Get user IP address
+        void this.loadLogs();
         this.updateUserIpAddress();
-        // Update IP address periodically in case it's still loading
-        this.ipUpdateInterval = setInterval(() => {
-            this.updateUserIpAddress();
-        }, 2000);
+
+        if (this.userIpAddress === 'Loading...') {
+            this.ipUpdateInterval = setInterval(() => {
+                this.updateUserIpAddress();
+                if (this.userIpAddress !== 'Loading...' && this.ipUpdateInterval) {
+                    clearInterval(this.ipUpdateInterval);
+                    this.ipUpdateInterval = null;
+                }
+            }, 2000);
+        }
     }
 
     private updateUserIpAddress(): void {
@@ -69,7 +68,7 @@ export class HistoryComponent implements OnInit, OnDestroy {
         this.error = null;
 
         try {
-            this.logs = await this.loggingService.getLogs(1000); // Load up to 1000 logs
+            this.logs = await this.loggingService.getLogs(1000);
             this.updateFilterOptions();
             this.applyFilters();
             this.updatePagination();
@@ -96,141 +95,90 @@ export class HistoryComponent implements OnInit, OnDestroy {
         }
     }
 
+    private extractRecentUniqueValues(selector: (log: LogEntry) => string | undefined): string[] {
+        const recentMap = new Map<string, Date>();
+        for (const log of this.logs) {
+            const val = selector(log);
+            if (val && val !== 'Unknown') {
+                const existing = recentMap.get(val);
+                if (!existing || log.timestamp > existing) {
+                    recentMap.set(val, log.timestamp);
+                }
+            }
+        }
+        return Array.from(recentMap.entries())
+            .sort((a, b) => (b[1].getTime() - a[1].getTime()) || a[0].localeCompare(b[0]))
+            .map(([value]) => value);
+    }
+
     private updateFilterOptions(): void {
-        // Extract unique categories
-        this.categories = [...new Set(this.logs.map(log => log.category))].sort();
-
-        // Extract unique components
-        this.components = [...new Set(this.logs.map(log => log.component))].sort();
-
-        // Extract unique IP addresses, ordered by most recent first
-        const ipMap = new Map<string, Date>();
-        this.logs.forEach(log => {
-            if (log.ipAddress && log.ipAddress !== 'Unknown') {
-                const existingDate = ipMap.get(log.ipAddress);
-                if (!existingDate || log.timestamp > existingDate) {
-                    ipMap.set(log.ipAddress, log.timestamp);
-                }
-            }
-        });
-
-        // Sort by most recent timestamp first, then by IP address
-        this.ipAddresses = Array.from(ipMap.entries())
-            .sort((a, b) => {
-                // First sort by timestamp (most recent first)
-                if (b[1].getTime() !== a[1].getTime()) {
-                    return b[1].getTime() - a[1].getTime();
-                }
-                // Then by IP address if timestamps are equal
-                return a[0].localeCompare(b[0]);
-            })
-            .map(entry => entry[0]);
-
-        // Extract unique timezones, ordered by most recent first
-        const timezoneMap = new Map<string, Date>();
-        this.logs.forEach(log => {
-            if (log.timezone && log.timezone !== 'Unknown') {
-                const existingDate = timezoneMap.get(log.timezone);
-                if (!existingDate || log.timestamp > existingDate) {
-                    timezoneMap.set(log.timezone, log.timestamp);
-                }
-            }
-        });
-
-        this.timezones = Array.from(timezoneMap.entries())
-            .sort((a, b) => {
-                if (b[1].getTime() !== a[1].getTime()) {
-                    return b[1].getTime() - a[1].getTime();
-                }
-                return a[0].localeCompare(b[0]);
-            })
-            .map(entry => entry[0]);
-
-        // Extract unique languages, ordered by most recent first
-        const languageMap = new Map<string, Date>();
-        this.logs.forEach(log => {
-            if (log.language && log.language !== 'Unknown') {
-                const existingDate = languageMap.get(log.language);
-                if (!existingDate || log.timestamp > existingDate) {
-                    languageMap.set(log.language, log.timestamp);
-                }
-            }
-        });
-
-        this.languages = Array.from(languageMap.entries())
-            .sort((a, b) => {
-                if (b[1].getTime() !== a[1].getTime()) {
-                    return b[1].getTime() - a[1].getTime();
-                }
-                return a[0].localeCompare(b[0]);
-            })
-            .map(entry => entry[0]);
+        this.categories = [...new Set(this.logs.map(log => log.category).filter(Boolean))].sort();
+        this.components = [...new Set(this.logs.map(log => log.component).filter(Boolean))].sort();
+        this.ipAddresses = this.extractRecentUniqueValues(log => log.ipAddress);
+        this.timezones = this.extractRecentUniqueValues(log => log.timezone);
+        this.languages = this.extractRecentUniqueValues(log => log.language);
     }
 
     onFilterChange(): void {
         this.applyFilters();
-        this.currentPage = 1; // Reset to first page when filters change
+        this.currentPage = 1;
+    }
+
+    private serializeDetailsForSearch(details: unknown): string {
+        if (details === null || details === undefined) return '';
+        if (typeof details === 'string') return details.toLowerCase();
+        try {
+            return JSON.stringify(details).toLowerCase();
+        } catch {
+            return String(details).toLowerCase();
+        }
     }
 
     applyFilters(): void {
         let filtered = [...this.logs];
 
-        // Filter by category
         if (this.selectedCategory) {
             filtered = filtered.filter(log => log.category === this.selectedCategory);
         }
-
-        // Filter by level
         if (this.selectedLevel) {
             filtered = filtered.filter(log => log.level === this.selectedLevel);
         }
-
-        // Filter by component
         if (this.selectedComponent) {
             filtered = filtered.filter(log => log.component === this.selectedComponent);
         }
-
-        // Filter by IP address
         if (this.selectedIpAddress) {
             filtered = filtered.filter(log => log.ipAddress === this.selectedIpAddress);
         }
-
-        // Filter by timezone
         if (this.selectedTimezone) {
             filtered = filtered.filter(log => log.timezone === this.selectedTimezone);
         }
-
-        // Filter by language
         if (this.selectedLanguage) {
             filtered = filtered.filter(log => log.language === this.selectedLanguage);
         }
-
-        // Filter by admin
         if (this.selectedAdmin) {
             const isAdminValue = this.selectedAdmin === 'true';
             filtered = filtered.filter(log => log.isAdmin === isAdminValue);
         }
-
-        // Filter by search text
         if (this.searchText.trim()) {
-            const searchLower = this.searchText.toLowerCase();
+            const searchLower = this.searchText.trim().toLowerCase();
             filtered = filtered.filter(log =>
-                log.action.toLowerCase().includes(searchLower) ||
-                log.details?.toString().toLowerCase().includes(searchLower) ||
-                log.component.toLowerCase().includes(searchLower)
+                (log.action ?? '').toLowerCase().includes(searchLower) ||
+                (log.component ?? '').toLowerCase().includes(searchLower) ||
+                this.serializeDetailsForSearch(log.details).includes(searchLower)
             );
         }
-
-        // Filter by date range
         if (this.dateRange.start) {
-            const startDate = new Date(this.dateRange.start);
-            filtered = filtered.filter(log => log.timestamp >= startDate);
+            const startDate = parseLocalIsoDate(this.dateRange.start);
+            if (startDate) {
+                filtered = filtered.filter(log => log.timestamp >= startDate);
+            }
         }
-
         if (this.dateRange.end) {
-            const endDate = new Date(this.dateRange.end);
-            endDate.setHours(23, 59, 59, 999); // Include entire end date
-            filtered = filtered.filter(log => log.timestamp <= endDate);
+            const endDate = parseLocalIsoDate(this.dateRange.end);
+            if (endDate) {
+                endDate.setHours(23, 59, 59, 999);
+                filtered = filtered.filter(log => log.timestamp <= endDate);
+            }
         }
 
         this.filteredLogs = filtered;
@@ -251,7 +199,7 @@ export class HistoryComponent implements OnInit, OnDestroy {
     }
 
     private updatePagination(): void {
-        this.totalPages = Math.ceil(this.filteredLogs.length / this.itemsPerPage);
+        this.totalPages = Math.max(1, Math.ceil(this.filteredLogs.length / this.itemsPerPage));
         if (this.currentPage > this.totalPages) {
             this.currentPage = 1;
         }
@@ -259,8 +207,7 @@ export class HistoryComponent implements OnInit, OnDestroy {
 
     get paginatedLogs(): LogEntry[] {
         const startIndex = (this.currentPage - 1) * this.itemsPerPage;
-        const endIndex = startIndex + this.itemsPerPage;
-        return this.filteredLogs.slice(startIndex, endIndex);
+        return this.filteredLogs.slice(startIndex, startIndex + this.itemsPerPage);
     }
 
     onPageChange(page: number): void {
@@ -269,7 +216,7 @@ export class HistoryComponent implements OnInit, OnDestroy {
 
     onPageJump(inputPage: string): void {
         const pageNumber = parseInt(inputPage, 10);
-        if (!isNaN(pageNumber) && pageNumber >= 1 && pageNumber <= this.totalPages) {
+        if (!Number.isNaN(pageNumber) && pageNumber >= 1 && pageNumber <= this.totalPages) {
             this.currentPage = pageNumber;
         }
     }
@@ -308,136 +255,121 @@ export class HistoryComponent implements OnInit, OnDestroy {
         return new Date(timestamp).toLocaleTimeString();
     }
 
-    formatDetails(details: any): string {
+    formatDetails(details: unknown): string {
         if (typeof details === 'string') {
             return details;
         }
         if (typeof details === 'object' && details !== null) {
-            // Format as key/value pairs instead of JSON
-            return Object.entries(details)
-                .map(([key, value]) => `${key}: ${value}`)
+            return Object.entries(details as Record<string, unknown>)
+                .map(([key, value]) => `${key}: ${typeof value === 'object' && value !== null ? JSON.stringify(value) : value}`)
                 .join('\n');
         }
-        return String(details);
+        return String(details ?? '');
     }
 
-    formatAction(action: string, category: string, details: any): string {
-        // Make action more specific based on category and details
+    formatAction(action: string, category: string, details: unknown): string {
+        const safeAction = action ?? '';
+        const detailObj = (typeof details === 'object' && details !== null) ? details as Record<string, unknown> : null;
+
         switch (category) {
             case 'user_action':
-                if (action === 'button_click') {
-                    if (details && details.buttonName) {
-                        return details.buttonName.replace(/_/g, ' ');
-                    }
-                    // If button_click action but no buttonName, return empty string to avoid "button click" text
-                    return '';
+                if (safeAction === 'button_click') {
+                    return typeof detailObj?.['buttonName'] === 'string'
+                        ? detailObj['buttonName'].replace(/_/g, ' ')
+                        : '';
                 }
-                if (action.includes('button') && action !== 'button_click') {
-                    return action.replace('button_click_', '').replace(/_/g, ' ');
+                if (safeAction.includes('button') && safeAction !== 'button_click') {
+                    return safeAction.replace('button_click_', '').replace(/_/g, ' ');
                 }
-                if (action.includes('form')) {
-                    return `Form submitted: ${action.replace('form_submit_', '').replace(/_/g, ' ')}`;
+                if (safeAction.includes('form')) {
+                    return `Form submitted: ${safeAction.replace('form_submit_', '').replace(/_/g, ' ')}`;
                 }
-                return action.replace(/_/g, ' ');
+                return safeAction.replace(/_/g, ' ');
 
             case 'file_upload':
-                if (details && details.fileName) {
-                    return `File uploaded: ${details.fileName}`;
+                if (typeof detailObj?.['fileName'] === 'string') {
+                    return `File uploaded: ${detailObj['fileName']}`;
                 }
-                return `File upload: ${action.replace(/_/g, ' ')}`;
+                return `File upload: ${safeAction.replace(/_/g, ' ')}`;
 
             case 'data_processing':
-                if (details && details.operation) {
-                    return `Data processed: ${details.operation}`;
+                if (typeof detailObj?.['operation'] === 'string') {
+                    return `Data processed: ${detailObj['operation']}`;
                 }
-                return `Data processing: ${action.replace(/_/g, ' ')}`;
+                return `Data processing: ${safeAction.replace(/_/g, ' ')}`;
 
             case 'export':
-                if (details && details.format) {
-                    return `Export generated: ${details.format.toUpperCase()}`;
+                if (typeof detailObj?.['format'] === 'string') {
+                    return `Export generated: ${detailObj['format'].toUpperCase()}`;
                 }
-                return `Export: ${action.replace(/_/g, ' ')}`;
+                return `Export: ${safeAction.replace(/_/g, ' ')}`;
 
             case 'error':
-                if (details && details.error) {
-                    return `Error occurred: ${details.error}`;
+                if (typeof detailObj?.['errorMessage'] === 'string') {
+                    return `Error occurred: ${detailObj['errorMessage']}`;
                 }
-                return `Error: ${action.replace(/_/g, ' ')}`;
+                if (typeof detailObj?.['error'] === 'string') {
+                    return `Error occurred: ${detailObj['error']}`;
+                }
+                return `Error: ${safeAction.replace(/_/g, ' ')}`;
 
             case 'system':
-                if (details && details.event) {
-                    return `System event: ${details.event}`;
+                if (typeof detailObj?.['event'] === 'string') {
+                    return `System event: ${detailObj['event']}`;
                 }
-                return `System: ${action.replace(/_/g, ' ')}`;
+                return `System: ${safeAction.replace(/_/g, ' ')}`;
 
             default:
-                return action.replace(/_/g, ' ');
+                return safeAction.replace(/_/g, ' ');
         }
     }
 
     refreshLogs(): void {
-        this.loadLogs();
+        void this.loadLogs();
+    }
+
+    private escapeCsvCell(value: string): string {
+        return `"${value.replace(/"/g, '""')}"`;
     }
 
     exportLogs(): void {
-        // Create CSV content
         const headers = ['Timestamp', 'Category', 'Action', 'IP Address', 'Timezone', 'Language', 'Admin', 'Details'];
         const csvContent = [
             headers.join(','),
             ...this.filteredLogs.map(log => [
-                this.formatTimestamp(log.timestamp),
-                log.category,
-                `"${log.component} - ${this.formatAction(log.action, log.category, log.details).replace(/"/g, '""')}"`,
-                log.ipAddress || 'Unknown',
-                log.timezone || 'Unknown',
-                log.language || 'Unknown',
+                this.escapeCsvCell(this.formatTimestamp(log.timestamp)),
+                this.escapeCsvCell(log.category ?? ''),
+                this.escapeCsvCell(`${log.component ?? ''} - ${this.formatAction(log.action, log.category, log.details)}`),
+                this.escapeCsvCell(log.ipAddress || 'Unknown'),
+                this.escapeCsvCell(log.timezone || 'Unknown'),
+                this.escapeCsvCell(log.language || 'Unknown'),
                 log.isAdmin ? 'true' : 'false',
-                `"${this.formatDetails(log.details).replace(/"/g, '""')}"`
+                this.escapeCsvCell(this.formatDetails(log.details))
             ].join(','))
         ].join('\n');
 
-        // Create and download file
-        const blob = new Blob([csvContent], { type: 'text/csv' });
-        const url = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `application_logs_${new Date().toISOString().split('T')[0]}.csv`;
-        link.click();
-        window.URL.revokeObjectURL(url);
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+        downloadBlob(blob, `application_logs_${getLocalTodayIsoDate()}.csv`);
     }
 
     formatIpAddress(ipAddress?: string): string {
-        if (!ipAddress || ipAddress === 'Unknown') {
-            return '🌐 Unknown';
-        }
-        return `🌐 ${ipAddress}`;
+        return (!ipAddress || ipAddress === 'Unknown') ? '🌐 Unknown' : `🌐 ${ipAddress}`;
     }
 
     formatTimezone(timezone?: string): string {
-        if (!timezone || timezone === 'Unknown') {
-            return '🕐 Unknown';
-        }
-        // Format timezone to be more readable (e.g., "America/New_York" -> "New York")
+        if (!timezone || timezone === 'Unknown') return '🕐 Unknown';
         const parts = timezone.split('/');
-        if (parts.length > 1) {
-            return `🕐 ${parts[parts.length - 1].replace(/_/g, ' ')}`;
-        }
-        return `🕐 ${timezone}`;
+        return parts.length > 1 ? `🕐 ${parts[parts.length - 1].replace(/_/g, ' ')}` : `🕐 ${timezone}`;
     }
 
     formatLanguage(language?: string): string {
-        if (!language || language === 'Unknown') {
-            return '🌍 Unknown';
-        }
-        // Format language code (e.g., "en-US" -> "🇺🇸 en-US" or just show the language)
-        return `🌍 ${language}`;
+        return (!language || language === 'Unknown') ? '🌍 Unknown' : `🌍 ${language}`;
     }
 
     ngOnDestroy(): void {
-        // Clear IP update interval
         if (this.ipUpdateInterval) {
             clearInterval(this.ipUpdateInterval);
+            this.ipUpdateInterval = null;
         }
     }
 }
-

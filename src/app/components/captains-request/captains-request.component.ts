@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RfqStateService } from '../../services/rfq-state.service';
@@ -8,9 +8,10 @@ import { RfqStateService } from '../../services/rfq-state.service';
     standalone: true,
     imports: [CommonModule, FormsModule],
     templateUrl: './captains-request.component.html',
-    styleUrls: ['../our-quote/our-quote.component.scss']
+    styleUrl: './captains-request.component.scss'
 })
 export class RfqCaptainsRequestComponent {
+    readonly rfqState = inject(RfqStateService);
     isDragOver = false;
     removeDialogVisible = false;
     fileIndexPendingRemoval: number | null = null;
@@ -83,8 +84,6 @@ export class RfqCaptainsRequestComponent {
             footnote: 'Additional remark columns can be combined by selecting secondary/tertiary dropdowns.'
         }
     };
-
-    constructor(public rfqState: RfqStateService) { }
 
     onDragOver(event: DragEvent): void {
         event.preventDefault();

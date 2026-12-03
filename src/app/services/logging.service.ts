@@ -1,9 +1,10 @@
-import { Injectable } from '@angular/core';
+import { Injectable, OnDestroy, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { collection, addDoc, query, orderBy, limit, getDocs, where, Timestamp } from 'firebase/firestore';
-import { db } from '../firebase.config';
+import { collection, addDoc, query, orderBy, limit, getDocs, Timestamp, QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { catchError, timeout } from 'rxjs/operators';
-import { of, Observable } from 'rxjs';
+import { of } from 'rxjs';
+import { db } from '../firebase.config';
+import { HISTORY_ACCESS_STORAGE_KEY } from '../guards/history-access.guard';
 
 export interface LogEntry {
     id?: string;
@@ -11,7 +12,7 @@ export interface LogEntry {
     level: 'info' | 'warn' | 'error' | 'debug';
     category: 'user_action' | 'file_upload' | 'data_processing' | 'export' | 'error' | 'system';
     action: string;
-    details: any;
+    details: unknown;
     userId?: string;
     sessionId: string;
     component: string;
@@ -23,48 +24,83 @@ export interface LogEntry {
     isAdmin?: boolean;
 }
 
+interface QueuedLogEntry {
+    entry: LogEntry;
+    attempts: number;
+}
+
+const MAX_QUEUE_SIZE = 500;
+const MAX_RETRY_ATTEMPTS = 3;
+
 @Injectable({
     providedIn: 'root'
 })
-export class LoggingService {
-    private sessionId: string;
-    private logQueue: LogEntry[] = [];
+export class LoggingService implements OnDestroy {
+    private readonly http = inject(HttpClient);
+    private readonly sessionId: string;
+    private readonly logQueue: QueuedLogEntry[] = [];
     private isOnline: boolean = navigator.onLine;
-    private batchSize: number = 10;
-    private batchTimeout: number = 5000; // 5 seconds
-    private retentionDays: number = 5; // Logs are retained for 5 days
-    private batchTimer: any;
+    private readonly batchSize = 10;
+    private readonly batchTimeout = 5000;
+    private batchTimer: ReturnType<typeof setInterval> | null = null;
     private cachedIpAddress: string | null = null;
-    private ipFetchInProgress: boolean = false;
+    private ipFetchInProgress = false;
+    private lastIpFetchAt = 0;
 
-    constructor(private http: HttpClient) {
+    private readonly onlineHandler = (): void => {
+        this.isOnline = true;
+        void this.processLogQueue();
+    };
+
+    private readonly offlineHandler = (): void => {
+        this.isOnline = false;
+    };
+
+    constructor() {
         this.sessionId = this.generateSessionId();
-        this.setupOnlineListener();
+        window.addEventListener('online', this.onlineHandler);
+        window.addEventListener('offline', this.offlineHandler);
         this.startBatchProcessor();
-        this.fetchIpAddress(); // Pre-fetch IP address on service initialization
+        this.fetchIpAddress();
     }
 
     private generateSessionId(): string {
-        return 'session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-    }
-
-    private setupOnlineListener(): void {
-        window.addEventListener('online', () => {
-            this.isOnline = true;
-            this.processLogQueue();
-        });
-
-        window.addEventListener('offline', () => {
-            this.isOnline = false;
-        });
+        return 'session_' + Date.now() + '_' + Math.random().toString(36).slice(2, 11);
     }
 
     private startBatchProcessor(): void {
         this.batchTimer = setInterval(() => {
             if (this.logQueue.length > 0 && this.isOnline) {
-                this.processLogQueue();
+                void this.processLogQueue();
             }
         }, this.batchTimeout);
+    }
+
+    private stripUndefined(value: unknown, depth = 0): unknown {
+        if (depth > 6 || value === null || value === undefined) {
+            return value;
+        }
+        if (value instanceof Date || value instanceof Timestamp) {
+            return value;
+        }
+        if (Array.isArray(value)) {
+            return value
+                .map(item => this.stripUndefined(item, depth + 1))
+                .filter(item => item !== undefined);
+        }
+        if (typeof value === 'object') {
+            const result: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+                if (v !== undefined) {
+                    const cleaned = this.stripUndefined(v, depth + 1);
+                    if (cleaned !== undefined) {
+                        result[k] = cleaned;
+                    }
+                }
+            }
+            return result;
+        }
+        return value;
     }
 
     private async processLogQueue(): Promise<void> {
@@ -72,21 +108,36 @@ export class LoggingService {
             return;
         }
 
-        const logsToProcess = this.logQueue.splice(0, this.batchSize);
+        const itemsToProcess = this.logQueue.splice(0, this.batchSize);
+        const logCollection = collection(db, 'application_logs');
 
-        try {
-            const logCollection = collection(db, 'application_logs');
-            const batch = logsToProcess.map(log => addDoc(logCollection, {
-                ...log,
-                timestamp: Timestamp.fromDate(log.timestamp)
-            }));
+        const results = await Promise.allSettled(
+            itemsToProcess.map(({ entry }) => {
+                const payload = this.stripUndefined({
+                    ...entry,
+                    timestamp: Timestamp.fromDate(entry.timestamp)
+                }) as Record<string, unknown>;
+                return addDoc(logCollection, payload);
+            })
+        );
 
-            await Promise.all(batch);
-            console.log(`Successfully logged ${logsToProcess.length} entries to Firestore`);
-        } catch (error) {
-            console.error('Error logging to Firestore:', error);
-            // Re-add failed logs to the queue for retry
-            this.logQueue.unshift(...logsToProcess);
+        const retryable: QueuedLogEntry[] = [];
+        results.forEach((result, idx) => {
+            if (result.status === 'rejected') {
+                const item = itemsToProcess[idx];
+                if (item.attempts + 1 < MAX_RETRY_ATTEMPTS) {
+                    retryable.push({ entry: item.entry, attempts: item.attempts + 1 });
+                } else {
+                    console.error('Dropping log entry after max retries:', result.reason);
+                }
+            }
+        });
+
+        if (retryable.length > 0) {
+            this.logQueue.push(...retryable);
+            if (this.logQueue.length > MAX_QUEUE_SIZE) {
+                this.logQueue.splice(0, this.logQueue.length - MAX_QUEUE_SIZE);
+            }
         }
     }
 
@@ -94,67 +145,69 @@ export class LoggingService {
         level: LogEntry['level'],
         category: LogEntry['category'],
         action: string,
-        details: any,
+        details: unknown,
         component: string
     ): LogEntry {
-        // Capture timezone
-        let timezone: string | undefined;
+        let timezone = 'Unknown';
         try {
-            timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        } catch (e) {
+            timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Unknown';
+        } catch {
             timezone = 'Unknown';
         }
 
-        // Capture language
         const language = navigator.language || 'Unknown';
-
-        // Check if user is admin (has secret word saved)
-        const STORAGE_KEY = 'history_access_granted';
-        const isAdmin = localStorage.getItem(STORAGE_KEY) === 'true';
+        const isAdmin = localStorage.getItem(HISTORY_ACCESS_STORAGE_KEY) === 'true';
 
         return {
             timestamp: new Date(),
             level,
             category,
             action,
-            details,
+            details: details ?? {},
             sessionId: this.sessionId,
             component,
             url: window.location.href,
             userAgent: navigator.userAgent,
             ipAddress: this.cachedIpAddress || 'Unknown',
-            timezone: timezone,
-            language: language,
-            isAdmin: isAdmin
+            timezone,
+            language,
+            isAdmin
         };
     }
 
     private fetchIpAddress(): void {
-        if (this.ipFetchInProgress || this.cachedIpAddress) {
+        if (this.ipFetchInProgress) {
+            return;
+        }
+
+        const now = Date.now();
+        // Throttle retries to at most once every 5 minutes if previous fetch failed
+        if (this.cachedIpAddress === 'Unknown' && now - this.lastIpFetchAt < 5 * 60 * 1000) {
+            return;
+        }
+        if (this.cachedIpAddress && this.cachedIpAddress !== 'Unknown') {
             return;
         }
 
         this.ipFetchInProgress = true;
+        this.lastIpFetchAt = now;
 
-        // Use ipify API to get public IP address
-        this.http.get<{ ip: string }>('https://api.ipify.org?format=json')
+        this.http.get<{ ip?: string }>('https://api.ipify.org?format=json')
             .pipe(
-                timeout(5000), // 5 second timeout
-                catchError(() => {
-                    // Fallback to another service if ipify fails
-                    return this.http.get<{ ip: string }>('https://httpbin.org/ip')
-                        .pipe(
-                            timeout(5000),
-                            catchError(() => {
-                                // Final fallback - return observable with 'Unknown'
-                                return of({ ip: 'Unknown' });
-                            })
-                        );
-                })
+                timeout(5000),
+                catchError(() =>
+                    this.http.get<{ origin?: string; ip?: string }>('https://httpbin.org/ip').pipe(
+                        timeout(5000),
+                        catchError(() => of({ ip: 'Unknown' }))
+                    )
+                )
             )
             .subscribe({
                 next: (response) => {
-                    this.cachedIpAddress = response.ip;
+                    const resolved = ('ip' in response && response.ip)
+                        ? response.ip
+                        : ('origin' in response && response.origin ? response.origin.split(',')[0].trim() : 'Unknown');
+                    this.cachedIpAddress = resolved || 'Unknown';
                     this.ipFetchInProgress = false;
                 },
                 error: () => {
@@ -165,68 +218,46 @@ export class LoggingService {
     }
 
     private refreshIpAddressIfNeeded(): void {
-        // Refresh IP address every hour or if it's unknown
         if (!this.cachedIpAddress || this.cachedIpAddress === 'Unknown') {
             this.fetchIpAddress();
         }
     }
 
-    // Public method to get the current IP address
     getIpAddress(): string {
         return this.cachedIpAddress || 'Loading...';
     }
 
-    // Public logging methods
-    logUserAction(action: string, details: any, component: string): void {
+    logUserAction(action: string, details: unknown, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', action, details, component);
-        this.addToQueue(logEntry);
+        this.addToQueue(this.createLogEntry('info', 'user_action', action, details, component));
     }
 
     logFileUpload(fileName: string, fileSize: number, fileType: string, category: string, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'file_upload', 'file_uploaded', {
+        this.addToQueue(this.createLogEntry('info', 'file_upload', 'file_uploaded', {
             fileName,
             fileSize,
             fileType,
             category
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
-    logDataProcessing(action: string, details: any, component: string): void {
+    logDataProcessing(action: string, details: unknown, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'data_processing', action, details, component);
-        this.addToQueue(logEntry);
+        this.addToQueue(this.createLogEntry('info', 'data_processing', action, details, component));
     }
 
-    logExport(action: string, details: any, component: string): void {
+    logExport(action: string, details: unknown, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'export', action, details, component);
-        this.addToQueue(logEntry);
+        this.addToQueue(this.createLogEntry('info', 'export', action, details, component));
     }
 
-
-    logError(error: Error | string, context: string, component: string, additionalDetails?: any): void {
+    logError(error: Error | string, context: string, component: string, additionalDetails?: unknown): void {
         this.refreshIpAddressIfNeeded();
-        let errorMessage: string;
-        let errorStack: string | undefined;
-        let errorName: string | undefined;
-
-        if (error instanceof Error) {
-            errorMessage = error.message;
-            errorStack = error.stack;
-            errorName = error.name;
-        } else {
-            errorMessage = error;
-            errorStack = undefined;
-            errorName = 'StringError';
-        }
-
-        const logEntry = this.createLogEntry('error', 'error', 'error_occurred', {
-            errorMessage,
-            errorStack,
-            errorName,
+        const isErr = error instanceof Error;
+        const errorDetails: Record<string, unknown> = {
+            errorMessage: isErr ? error.message : error,
+            errorName: isErr ? error.name : 'StringError',
             context,
             timestamp: new Date().toISOString(),
             userAgent: navigator.userAgent,
@@ -234,135 +265,123 @@ export class LoggingService {
             screenResolution: `${screen.width}x${screen.height}`,
             windowSize: `${window.innerWidth}x${window.innerHeight}`,
             language: navigator.language,
-            platform: navigator.platform,
             cookieEnabled: navigator.cookieEnabled,
-            onLine: navigator.onLine,
-            additionalDetails
-        }, component);
+            onLine: navigator.onLine
+        };
 
-        // Also log to console for immediate debugging
+        if (isErr && error.stack) {
+            errorDetails['errorStack'] = error.stack;
+        }
+        if (additionalDetails !== undefined) {
+            errorDetails['additionalDetails'] = additionalDetails;
+        }
+
         console.error(`[${component}] ${context}:`, {
-            error: error instanceof Error ? error : new Error(error),
+            error: isErr ? error : new Error(error),
             additionalDetails,
             timestamp: new Date().toISOString()
         });
 
-        this.addToQueue(logEntry);
+        this.addToQueue(this.createLogEntry('error', 'error', 'error_occurred', errorDetails, component));
     }
 
-    logSystemEvent(action: string, details: any, component: string): void {
+    logSystemEvent(action: string, details: unknown, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'system', action, details, component);
-        this.addToQueue(logEntry);
+        this.addToQueue(this.createLogEntry('info', 'system', action, details, component));
     }
 
-    logButtonClick(buttonName: string, component: string, additionalDetails?: any): void {
+    logButtonClick(buttonName: string, component: string, additionalDetails?: Record<string, unknown>): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', 'button_click', {
+        this.addToQueue(this.createLogEntry('info', 'user_action', 'button_click', {
             buttonName,
             ...additionalDetails
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
-    logFormSubmission(formName: string, formData: any, component: string): void {
+    logFormSubmission(formName: string, formData: Record<string, unknown>, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', 'form_submission', {
+        this.addToQueue(this.createLogEntry('info', 'user_action', 'form_submission', {
             formName,
             formData: this.sanitizeFormData(formData)
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
-    logFilterChange(filterType: string, filterValue: any, component: string): void {
+    logFilterChange(filterType: string, filterValue: unknown, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', 'filter_change', {
+        this.addToQueue(this.createLogEntry('info', 'user_action', 'filter_change', {
             filterType,
             filterValue
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
     logSortChange(column: string, direction: string, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', 'sort_change', {
+        this.addToQueue(this.createLogEntry('info', 'user_action', 'sort_change', {
             column,
             direction
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
     logDataSelection(selectionType: string, selectedCount: number, totalCount: number, component: string): void {
         this.refreshIpAddressIfNeeded();
-        const logEntry = this.createLogEntry('info', 'user_action', 'data_selection', {
+        this.addToQueue(this.createLogEntry('info', 'user_action', 'data_selection', {
             selectionType,
             selectedCount,
             totalCount
-        }, component);
-        this.addToQueue(logEntry);
+        }, component));
     }
 
     private addToQueue(logEntry: LogEntry): void {
-        this.logQueue.push(logEntry);
-
-        // Process immediately if batch is full
+        this.logQueue.push({ entry: logEntry, attempts: 0 });
+        if (this.logQueue.length > MAX_QUEUE_SIZE) {
+            this.logQueue.shift();
+        }
         if (this.logQueue.length >= this.batchSize) {
-            this.processLogQueue();
+            void this.processLogQueue();
         }
     }
 
-    private sanitizeFormData(formData: any): any {
-        // Remove sensitive information from form data
+    private sanitizeFormData(formData: Record<string, unknown>): Record<string, unknown> {
         const sanitized = { ...formData };
         const sensitiveFields = ['password', 'token', 'secret', 'key'];
-
-        sensitiveFields.forEach(field => {
+        for (const field of sensitiveFields) {
             if (sanitized[field]) {
                 sanitized[field] = '[REDACTED]';
             }
-        });
-
+        }
         return sanitized;
     }
 
-    // Method to get logs for display in History component
-    async getLogs(limitCount: number = 100): Promise<LogEntry[]> {
+    private mapLogDocument(doc: QueryDocumentSnapshot<DocumentData>): LogEntry {
+        const data = doc.data();
+        const rawTs = data['timestamp'];
+        const timestamp = rawTs && typeof rawTs.toDate === 'function' ? rawTs.toDate() : new Date();
+        return {
+            id: doc.id,
+            timestamp,
+            level: data['level'] ?? 'info',
+            category: data['category'] ?? 'system',
+            action: data['action'] ?? '',
+            details: data['details'],
+            userId: data['userId'],
+            sessionId: data['sessionId'] ?? '',
+            component: data['component'] ?? '',
+            url: data['url'] ?? '',
+            userAgent: data['userAgent'] ?? '',
+            ipAddress: data['ipAddress'],
+            timezone: data['timezone'],
+            language: data['language'],
+            isAdmin: data['isAdmin'] !== undefined ? Boolean(data['isAdmin']) : false
+        };
+    }
+
+    async getLogs(limitCount = 100): Promise<LogEntry[]> {
         try {
             const logCollection = collection(db, 'application_logs');
-            const q = query(
-                logCollection,
-                orderBy('timestamp', 'desc'),
-                limit(limitCount)
-            );
-
+            const q = query(logCollection, orderBy('timestamp', 'desc'), limit(limitCount));
             const querySnapshot = await getDocs(q);
-            const logs: LogEntry[] = [];
-
-            querySnapshot.forEach((doc) => {
-                const data = doc.data();
-                logs.push({
-                    id: doc.id,
-                    timestamp: data['timestamp'].toDate(),
-                    level: data['level'],
-                    category: data['category'],
-                    action: data['action'],
-                    details: data['details'],
-                    userId: data['userId'],
-                    sessionId: data['sessionId'],
-                    component: data['component'],
-                    url: data['url'],
-                    userAgent: data['userAgent'],
-                    ipAddress: data['ipAddress'],
-                    timezone: data['timezone'],
-                    language: data['language'],
-                    isAdmin: data['isAdmin'] !== undefined ? data['isAdmin'] : false
-                });
-            });
-
-            return logs;
+            return querySnapshot.docs.map(doc => this.mapLogDocument(doc));
         } catch (error) {
-            console.error('Error fetching logs:', error);
-            // Create a temporary log entry for this error without adding to queue to avoid recursion
             console.error('[LoggingService] Failed to retrieve logs from Firestore:', {
                 error: error instanceof Error ? error : new Error(String(error)),
                 limitCount,
@@ -373,117 +392,15 @@ export class LoggingService {
         }
     }
 
-    // Method to get logs by category
-    async getLogsByCategory(category: string, limitCount: number = 50): Promise<LogEntry[]> {
-        try {
-            const logCollection = collection(db, 'application_logs');
-            const q = query(
-                logCollection,
-                where('category', '==', category),
-                orderBy('timestamp', 'desc'),
-                limit(limitCount)
-            );
-
-            const querySnapshot = await getDocs(q);
-            const logs: LogEntry[] = [];
-
-            querySnapshot.forEach((doc) => {
-                const data = doc.data();
-                logs.push({
-                    id: doc.id,
-                    timestamp: data['timestamp'].toDate(),
-                    level: data['level'],
-                    category: data['category'],
-                    action: data['action'],
-                    details: data['details'],
-                    userId: data['userId'],
-                    sessionId: data['sessionId'],
-                    component: data['component'],
-                    url: data['url'],
-                    userAgent: data['userAgent'],
-                    ipAddress: data['ipAddress'],
-                    timezone: data['timezone'],
-                    language: data['language'],
-                    isAdmin: data['isAdmin'] !== undefined ? data['isAdmin'] : false
-                });
-            });
-
-            return logs;
-        } catch (error) {
-            console.error('Error fetching logs by category:', error);
-            // Create a temporary log entry for this error without adding to queue to avoid recursion
-            console.error('[LoggingService] Failed to retrieve logs by category from Firestore:', {
-                error: error instanceof Error ? error : new Error(String(error)),
-                category,
-                limitCount,
-                timestamp: new Date().toISOString(),
-                url: window.location.href
-            });
-            return [];
-        }
-    }
-
-    // Method to get logs by date range
-    async getLogsByDateRange(startDate: Date, endDate: Date, limitCount: number = 100): Promise<LogEntry[]> {
-        try {
-            const logCollection = collection(db, 'application_logs');
-            const q = query(
-                logCollection,
-                where('timestamp', '>=', Timestamp.fromDate(startDate)),
-                where('timestamp', '<=', Timestamp.fromDate(endDate)),
-                orderBy('timestamp', 'desc'),
-                limit(limitCount)
-            );
-
-            const querySnapshot = await getDocs(q);
-            const logs: LogEntry[] = [];
-
-            querySnapshot.forEach((doc) => {
-                const data = doc.data();
-                logs.push({
-                    id: doc.id,
-                    timestamp: data['timestamp'].toDate(),
-                    level: data['level'],
-                    category: data['category'],
-                    action: data['action'],
-                    details: data['details'],
-                    userId: data['userId'],
-                    sessionId: data['sessionId'],
-                    component: data['component'],
-                    url: data['url'],
-                    userAgent: data['userAgent'],
-                    ipAddress: data['ipAddress'],
-                    timezone: data['timezone'],
-                    language: data['language'],
-                    isAdmin: data['isAdmin'] !== undefined ? data['isAdmin'] : false
-                });
-            });
-
-            return logs;
-        } catch (error) {
-            console.error('Error fetching logs by date range:', error);
-            // Create a temporary log entry for this error without adding to queue to avoid recursion
-            console.error('[LoggingService] Failed to retrieve logs by date range from Firestore:', {
-                error: error instanceof Error ? error : new Error(String(error)),
-                startDate: startDate.toISOString(),
-                endDate: endDate.toISOString(),
-                limitCount,
-                timestamp: new Date().toISOString(),
-                url: window.location.href
-            });
-            return [];
-        }
-    }
-
-    // Cleanup method
     ngOnDestroy(): void {
         if (this.batchTimer) {
             clearInterval(this.batchTimer);
+            this.batchTimer = null;
         }
-
-        // Process remaining logs
+        window.removeEventListener('online', this.onlineHandler);
+        window.removeEventListener('offline', this.offlineHandler);
         if (this.logQueue.length > 0) {
-            this.processLogQueue();
+            void this.processLogQueue();
         }
     }
 }

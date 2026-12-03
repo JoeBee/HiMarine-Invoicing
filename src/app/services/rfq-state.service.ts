@@ -1,10 +1,15 @@
 import { Injectable } from '@angular/core';
 import * as XLSX from 'xlsx';
-import { saveAs } from 'file-saver';
 import JSZip from 'jszip';
 import { LoggingService } from './logging.service';
 import { buildInvoiceStyleWorkbook, InvoiceWorkbookBank, InvoiceWorkbookData, InvoiceWorkbookItem } from '../utils/invoice-workbook-builder';
 import { COUNTRIES, COUNTRY_PORTS } from '../constants/countries.constants';
+import { COMPANY_BANK_PRESETS, EMPTY_COMPANY_BANK_DETAILS } from '../constants/company-bank.constants';
+import { CurrencyCode, CURRENCY_SYMBOL_MAP, detectCurrency, parseNumericValue } from '../utils/currency.utils';
+import { getLocalTodayIsoDate } from '../utils/date.utils';
+import { downloadBlob, isValidCellReference, openFileInNewTab, sanitizeFileName } from '../utils/file.utils';
+
+export { CurrencyCode, CURRENCY_SYMBOL_MAP };
 
 export interface TabInfo {
     tabName: string;
@@ -58,18 +63,6 @@ export interface ProposalTable {
     category: string;
 }
 
-export type CurrencyCode = 'GBP' | 'USD' | 'EUR' | 'AUD' | 'NZD' | 'CAD' | 'SGD';
-
-export const CURRENCY_SYMBOL_MAP: Record<CurrencyCode, string> = {
-    GBP: '£',
-    USD: '$',
-    EUR: '€',
-    AUD: 'A$',
-    NZD: 'NZ$',
-    CAD: 'C$',
-    SGD: 'S$'
-};
-
 export interface RfqData {
     // Our Company Details
     ourCompanyName: string;
@@ -114,8 +107,8 @@ export class RfqStateService {
     fileAnalyses: FileAnalysis[] = [];
     isProcessing = false;
     errorMessage = '';
-    selectedCompany: 'HI US' | 'HI UK' | 'EOS' = 'HI US';
-    selectedCurrency: CurrencyCode = 'USD';
+    selectedCompany: ('HI US' | 'HI UK' | 'EOS') | null = null;
+    selectedCurrency: CurrencyCode | null = null;
 
     rfqData: RfqData = {
         ourCompanyName: '',
@@ -174,15 +167,17 @@ export class RfqStateService {
     private proposalExportFileName = '';
 
     constructor(private readonly loggingService: LoggingService) {
-        this.onCompanySelectionChange();
+        if (this.selectedCompany) {
+            this.onCompanySelectionChange();
+        }
     }
 
-    setSelectedCurrency(currency: CurrencyCode): void {
+    setSelectedCurrency(currency: CurrencyCode | null): void {
         this.selectedCurrency = currency;
     }
 
     setProposalExportFileName(fileName: string | null | undefined): void {
-        this.proposalExportFileName = (fileName ?? '').trim();
+        this.proposalExportFileName = fileName ?? '';
     }
 
     getProposalExportFileName(): string {
@@ -190,12 +185,11 @@ export class RfqStateService {
     }
 
     getSelectedCurrencySymbol(): string {
-        return CURRENCY_SYMBOL_MAP[this.selectedCurrency] ?? '$';
+        return this.selectedCurrency ? (CURRENCY_SYMBOL_MAP[this.selectedCurrency] ?? '$') : '$';
     }
 
     private getTodayDate(): string {
-        const today = new Date();
-        return today.toISOString().split('T')[0];
+        return getLocalTodayIsoDate();
     }
 
     handleFiles(files: File[]): void {
@@ -791,33 +785,6 @@ export class RfqStateService {
         return hasTopLeft && hasRows && hasProduct && hasQty && hasUnit;
     }
 
-    canCreateRFQs(): boolean {
-        if (this.fileAnalyses.length === 0) {
-            return false;
-        }
-
-        const includedTabs: { analysis: FileAnalysis; tab: TabInfo }[] = [];
-        for (const analysis of this.fileAnalyses) {
-            for (const tab of analysis.tabs) {
-                if (tab.included) {
-                    includedTabs.push({ analysis, tab });
-                }
-            }
-        }
-
-        if (includedTabs.length === 0) {
-            return false;
-        }
-
-        for (const { tab } of includedTabs) {
-            if (!this.isTabReady(tab)) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     async createRFQs(): Promise<void> {
         this.loggingService.logUserAction('create_rfqs_clicked', {
             company: this.selectedCompany,
@@ -849,7 +816,7 @@ export class RfqStateService {
                     fileNameOverride
                 });
 
-                saveAs(blob, fileName);
+                downloadBlob(blob, fileName);
 
                 this.loggingService.logExport('proposal_rfq_created', {
                     fileName,
@@ -902,61 +869,14 @@ export class RfqStateService {
         if (value === undefined || value === null) {
             return null;
         }
-
-        const str = String(value).trim();
-        if (!str) {
-            return null;
-        }
-
-        const upper = str.toUpperCase();
-        if (upper.includes('NZ$') || upper.includes('NZD')) return 'NZ$';
-        if (upper.includes('A$') || upper.includes('AUD')) return 'A$';
-        if (upper.includes('C$') || upper.includes('CAD')) return 'C$';
-        if (upper.includes('S$') || upper.includes('SGD')) return 'S$';
-        if (str.includes('€') || upper.includes('EUR')) return '€';
-        if (str.includes('£') || upper.includes('GBP')) return '£';
-        if (str.includes('$')) {
-            if (!upper.includes('NZ$') && !upper.includes('A$') && !upper.includes('C$') && !upper.includes('S$')) {
-                return '$';
-            }
-        }
-        if (upper.includes('USD')) return '$';
-        return null;
+        return detectCurrency(String(value));
     }
 
     private parseNumericFromMixed(value: unknown): number | null {
         if (value === undefined || value === null) {
             return null;
         }
-
-        if (typeof value === 'number') {
-            return Number.isNaN(value) ? null : value;
-        }
-
-        if (typeof value === 'string') {
-            let cleaned = value.trim();
-            if (!cleaned) {
-                return null;
-            }
-            cleaned = cleaned.replace(/NZ\$/gi, '');
-            cleaned = cleaned.replace(/A\$/gi, '');
-            cleaned = cleaned.replace(/C\$/gi, '');
-            cleaned = cleaned.replace(/S\$/gi, '');
-            cleaned = cleaned.replace(/[€£$,]/g, '');
-            cleaned = cleaned.replace(/USD/gi, '');
-            cleaned = cleaned.replace(/NZD/gi, '');
-            cleaned = cleaned.replace(/AUD/gi, '');
-            cleaned = cleaned.replace(/CAD/gi, '');
-            cleaned = cleaned.replace(/SGD/gi, '');
-            cleaned = cleaned.trim();
-            if (!cleaned) {
-                return null;
-            }
-            const parsed = parseFloat(cleaned);
-            return Number.isNaN(parsed) ? null : parsed;
-        }
-
-        return null;
+        return parseNumericValue(typeof value === 'number' ? value : String(value));
     }
 
     private mapProposalItemToWorkbookItem(item: ProposalItem, fallbackCurrency: string): InvoiceWorkbookItem {
@@ -997,7 +917,7 @@ export class RfqStateService {
     }
 
     private sanitizeFileNameSegment(segment: string): string {
-        return segment.replace(/[<>:"/\\|?*]/g, '_');
+        return sanitizeFileName(segment);
     }
 
     private buildProposalFileName(table: ProposalTable): string {
@@ -1015,7 +935,9 @@ export class RfqStateService {
         if (table.tabName?.trim()) {
             parts.push(table.tabName.trim());
         }
-        parts.push(this.selectedCompany.replace(/\s+/g, ''));
+        if (this.selectedCompany) {
+            parts.push(this.selectedCompany.replace(/\s+/g, ''));
+        }
 
         return this.sanitizeFileNameSegment(parts.filter(Boolean).join('_'));
     }
@@ -1267,123 +1189,15 @@ export class RfqStateService {
     }
 
     onCompanySelectionChange(): void {
-        this.clearBankDetails();
+        Object.assign(this.rfqData, EMPTY_COMPANY_BANK_DETAILS);
 
-        switch (this.selectedCompany) {
-            case 'HI UK':
-                this.populateUKBankDetails();
-                break;
-            case 'HI US':
-                this.populateUSBankDetails();
-                break;
-            case 'EOS':
-                this.populateEOSBankDetails();
-                break;
-            default:
-                break;
+        if (this.selectedCompany === 'HI UK') {
+            Object.assign(this.rfqData, COMPANY_BANK_PRESETS.UK);
+        } else if (this.selectedCompany === 'HI US') {
+            Object.assign(this.rfqData, COMPANY_BANK_PRESETS.US);
+        } else if (this.selectedCompany === 'EOS') {
+            Object.assign(this.rfqData, COMPANY_BANK_PRESETS.EOS);
         }
-    }
-
-    private clearBankDetails(): void {
-        this.rfqData.ourCompanyName = '';
-        this.rfqData.ourCompanyAddress = '';
-        this.rfqData.ourCompanyAddress2 = '';
-        this.rfqData.ourCompanyCity = '';
-        this.rfqData.ourCompanyCountry = '';
-        this.rfqData.ourCompanyPhone = '';
-        this.rfqData.ourCompanyEmail = '';
-
-        this.rfqData.vesselName = '';
-        this.rfqData.vesselName2 = '';
-        this.rfqData.vesselAddress = '';
-        this.rfqData.vesselAddress2 = '';
-        this.rfqData.vesselCity = '';
-        this.rfqData.vesselCountry = '';
-
-        this.rfqData.bankName = '';
-        this.rfqData.bankAddress = '';
-        this.rfqData.iban = '';
-        this.rfqData.swiftCode = '';
-        this.rfqData.accountTitle = '';
-        this.rfqData.accountNumber = '';
-        this.rfqData.sortCode = '';
-        this.rfqData.achRouting = '';
-        this.rfqData.intermediaryBic = '';
-    }
-
-    private populateUKBankDetails(): void {
-        this.rfqData.ourCompanyName = 'HI MARINE COMPANY LIMITED';
-        this.rfqData.ourCompanyAddress = '167-169 Great Portland Street';
-        this.rfqData.ourCompanyAddress2 = '';
-        this.rfqData.ourCompanyCity = 'London, London, W1W 5PF';
-        this.rfqData.ourCompanyCountry = 'United Kingdom';
-        this.rfqData.ourCompanyPhone = '';
-        this.rfqData.ourCompanyEmail = 'office@himarinecompany.com';
-
-        this.rfqData.vesselName = '';
-        this.rfqData.vesselName2 = '';
-        this.rfqData.vesselAddress = '';
-        this.rfqData.vesselAddress2 = '';
-        this.rfqData.vesselCity = '';
-        this.rfqData.vesselCountry = '';
-
-        this.rfqData.bankName = 'Lloyds Bank plc';
-        this.rfqData.bankAddress = '6 Market Place, Oldham, OL11JG, United Kingdom';
-        this.rfqData.iban = 'GB84LOYD30962678553260';
-        this.rfqData.swiftCode = 'LOYDGB21446';
-        this.rfqData.accountTitle = 'HI MARINE COMPANY LIMITED';
-        this.rfqData.accountNumber = '78553260';
-        this.rfqData.sortCode = '30-96-26';
-    }
-
-    private populateUSBankDetails(): void {
-        this.rfqData.ourCompanyName = 'HI MARINE COMPANY INC.';
-        this.rfqData.ourCompanyAddress = '9407 N.E. Vancouver Mall Drive, Suite 104';
-        this.rfqData.ourCompanyAddress2 = '';
-        this.rfqData.ourCompanyCity = 'Vancouver, WA  98662';
-        this.rfqData.ourCompanyCountry = 'USA';
-        this.rfqData.ourCompanyPhone = '+1 857 2045786';
-        this.rfqData.ourCompanyEmail = 'office@himarinecompany.com';
-
-        this.rfqData.vesselName = '';
-        this.rfqData.vesselName2 = '';
-        this.rfqData.vesselAddress = '';
-        this.rfqData.vesselAddress2 = '';
-        this.rfqData.vesselCity = '';
-        this.rfqData.vesselCountry = '';
-
-        this.rfqData.bankName = 'Bank of America';
-        this.rfqData.bankAddress = '100 West 33d Street New York, New York 10001';
-        this.rfqData.accountNumber = '466002755612';
-        this.rfqData.swiftCode = 'BofAUS3N';
-        this.rfqData.achRouting = '011000138';
-        this.rfqData.accountTitle = 'Hi Marine Company Inc.';
-    }
-
-    private populateEOSBankDetails(): void {
-        this.rfqData.ourCompanyName = 'EOS SUPPLY LTD';
-        this.rfqData.ourCompanyAddress = '85 Great Portland Street, First Floor';
-        this.rfqData.ourCompanyAddress2 = '';
-        this.rfqData.ourCompanyCity = 'London, England, W1W 7LT';
-        this.rfqData.ourCompanyCountry = 'United Kingdom';
-        this.rfqData.ourCompanyPhone = '';
-        this.rfqData.ourCompanyEmail = '';
-
-        this.rfqData.vesselName = '';
-        this.rfqData.vesselName2 = '';
-        this.rfqData.vesselAddress = '';
-        this.rfqData.vesselAddress2 = '';
-        this.rfqData.vesselCity = '';
-        this.rfqData.vesselCountry = '';
-
-        this.rfqData.bankName = 'Revolut Ltd';
-        this.rfqData.bankAddress = '7 Westferry Circus, London, England, E14 4HD';
-        this.rfqData.iban = 'GB64REVO00996912321885';
-        this.rfqData.swiftCode = 'REVOGB21XXX';
-        this.rfqData.intermediaryBic = 'CHASGB2L';
-        this.rfqData.accountTitle = 'EOS SUPPLY LTD';
-        this.rfqData.accountNumber = '69340501';
-        this.rfqData.sortCode = '04-00-75';
     }
 
     onCountryChange(): void {
@@ -1403,36 +1217,38 @@ export class RfqStateService {
             fileType: analysis.file.type
         }, 'RfqStateService');
 
-        const url = URL.createObjectURL(analysis.file);
-        window.open(url, '_blank');
-        setTimeout(() => {
-            URL.revokeObjectURL(url);
-        }, 1000);
+        openFileInNewTab(analysis.file);
     }
 
-    onColumnChange(analysis: FileAnalysis, tab: TabInfo, columnType: 'product' | 'qty' | 'unit' | 'remark' | 'price'): void {
+    private readonly topLeftCellOptionsLimitedCache: readonly string[] = Array.from({ length: 10 }, (_, i) => `A${i + 1}`);
+    private readonly columnOptionsCache = new WeakMap<string[], string[]>();
+
+    onColumnChange(_analysis: FileAnalysis, _tab: TabInfo, _columnType: 'product' | 'qty' | 'unit' | 'remark' | 'price'): void {
         void this.refreshProposalPreview();
     }
 
-    getTopLeftCellOptions(): string[] {
-        const options: string[] = [];
-        for (let i = 1; i <= 25; i++) {
-            options.push('A' + i);
-        }
-        return options;
-    }
-
-    getTopLeftCellOptionsLimited(): string[] {
-        return this.getTopLeftCellOptions().slice(0, 10);
+    getTopLeftCellOptionsLimited(): readonly string[] {
+        return this.topLeftCellOptionsLimitedCache;
     }
 
     getColumnOptions(tab: TabInfo): string[] {
-        const headers = (tab.columnHeaders ?? []).map(header => header.trim()).filter(Boolean);
+        const rawHeaders = tab.columnHeaders;
+        if (rawHeaders) {
+            const cached = this.columnOptionsCache.get(rawHeaders);
+            if (cached) {
+                return cached;
+            }
+        }
 
+        const headers = (rawHeaders ?? []).map(header => header.trim()).filter(Boolean);
         const normalizedHeaders = new Set(headers.map(header => header.toLowerCase()));
         const fallback = this.fallbackColumnOptions.filter(option => !normalizedHeaders.has(option.toLowerCase()));
+        const combined = [...headers, ...fallback];
 
-        return [...headers, ...fallback];
+        if (rawHeaders) {
+            this.columnOptionsCache.set(rawHeaders, combined);
+        }
+        return combined;
     }
 
     onCompositeSelectionChanged(analysis: FileAnalysis, tab: TabInfo, columnType: 'unit' | 'remark', level: 0 | 1 | 2): void {
@@ -1477,7 +1293,7 @@ export class RfqStateService {
         input.value = value;
         tab.topLeftCell = value;
 
-        if (value && value.trim() !== '') {
+        if (value && isValidCellReference(value)) {
             input.removeAttribute('list');
 
             for (const analysis of this.fileAnalyses) {
@@ -1486,7 +1302,7 @@ export class RfqStateService {
                     break;
                 }
             }
-        } else {
+        } else if (!value || value.trim() === '') {
             tab.columnHeaders = [];
             tab.product = '';
             tab.qty = '';
@@ -1505,15 +1321,6 @@ export class RfqStateService {
             this.syncCompositeField(tab, 'unit');
             this.syncCompositeField(tab, 'remark');
         }
-    }
-
-    onIncludeChange(tab: TabInfo): void {
-        this.loggingService.logUserAction('include_toggled', {
-            tabName: tab.tabName,
-            included: tab.included
-        }, 'RfqStateService');
-
-        void this.refreshProposalPreview();
     }
 
     private updateInclusionState(tab: TabInfo): void {
@@ -1655,25 +1462,6 @@ export class RfqStateService {
         const input = event.target as HTMLInputElement;
         if (!input.value || input.value.trim() === '') {
             input.setAttribute('list', `topLeftList-${fileIndex}-${tabIndex}`);
-        }
-    }
-
-    onTopLeftCellSelectChange(event: Event, tab: TabInfo): void {
-        const select = event.target as HTMLSelectElement;
-        const value = select.value;
-
-        this.loggingService.logButtonClick('top_left_cell_select_change', 'RfqStateService', {
-            value: value
-        });
-
-        if (value === 'custom') {
-            tab.topLeftCell = '';
-            setTimeout(() => {
-                const input = select.closest('td')?.querySelector('.top-left-input') as HTMLInputElement;
-                if (input) {
-                    input.focus();
-                }
-            }, 0);
         }
     }
 

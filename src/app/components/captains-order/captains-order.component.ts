@@ -1,8 +1,9 @@
-import { Component } from '@angular/core';
-import { CommonModule } from '@angular/common';
+import { Component, OnInit, inject } from '@angular/core';
+import { DecimalPipe } from '@angular/common';
+import * as XLSX from 'xlsx';
 import { DataService, ExcelProcessedData, ExcelItemData } from '../../services/data.service';
 import { LoggingService } from '../../services/logging.service';
-import * as XLSX from 'xlsx';
+import { detectCurrency, parseNumericValue } from '../../utils/currency.utils';
 
 interface TabData {
     recordsWithTotal: number;
@@ -17,18 +18,34 @@ interface ExcelData {
 @Component({
     selector: 'app-captains-order',
     standalone: true,
-    imports: [CommonModule],
+    imports: [DecimalPipe],
     templateUrl: './captains-order.component.html',
-    styleUrls: ['./captains-order.component.scss']
+    styleUrl: './captains-order.component.scss'
 })
-export class CaptainsOrderComponent {
+export class CaptainsOrderComponent implements OnInit {
+    private readonly dataService = inject(DataService);
+    private readonly loggingService = inject(LoggingService);
+
     isDragOver = false;
     uploadedFile: File | null = null;
     isProcessing = false;
     excelData: ExcelData | null = null;
     errorMessage = '';
 
-    constructor(private dataService: DataService, private loggingService: LoggingService) {
+    ngOnInit(): void {
+        // Restore previously uploaded summary when navigating back to this tab
+        const existing = this.dataService.getExcelData();
+        if (existing) {
+            const restored: ExcelData = {};
+            for (const [tabName, tabInfo] of Object.entries(existing)) {
+                restored[tabName] = {
+                    recordsWithTotal: tabInfo.recordsWithTotal,
+                    sumOfTotals: tabInfo.sumOfTotals,
+                    currency: tabInfo.items[0]?.currency ?? ''
+                };
+            }
+            this.excelData = restored;
+        }
     }
 
     onDragOver(event: DragEvent): void {
@@ -58,17 +75,16 @@ export class CaptainsOrderComponent {
         const input = event.target as HTMLInputElement;
         if (input.files && input.files.length > 0) {
             this.handleFile(input.files[0]);
+            input.value = '';
         }
     }
 
     private handleFile(file: File): void {
-        // Log file upload attempt
         this.loggingService.logFileUpload(file.name, file.size, file.type, 'captains_order', 'CaptainsOrderComponent');
 
-        // Validate file type
         const validTypes = [
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', // .xlsx
-            'application/vnd.ms-excel' // .xls
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'application/vnd.ms-excel'
         ];
 
         if (!validTypes.includes(file.type) && !file.name.match(/\.(xlsx|xls)$/i)) {
@@ -89,7 +105,7 @@ export class CaptainsOrderComponent {
 
         this.uploadedFile = file;
         this.errorMessage = '';
-        this.processExcelFile(file);
+        void this.processExcelFile(file);
     }
 
     private async processExcelFile(file: File): Promise<void> {
@@ -97,12 +113,9 @@ export class CaptainsOrderComponent {
         this.excelData = null;
 
         try {
-            const data = await this.readExcelFile(file);
-            this.excelData = data;
-
-            // Also process with detailed items for invoice
-            const detailedData = await this.readExcelFileWithItems(file);
-            this.dataService.setExcelData(detailedData);
+            const { summary, detailed } = await this.parseExcelFileOnce(file);
+            this.excelData = summary;
+            this.dataService.setExcelData(detailed);
         } catch (error) {
             this.errorMessage = 'Error processing Excel file. Please ensure it has the required tabs and format.';
             this.loggingService.logError(
@@ -122,364 +135,136 @@ export class CaptainsOrderComponent {
         }
     }
 
-    private readExcelFile(file: File): Promise<ExcelData> {
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader();
+    private async parseExcelFileOnce(file: File): Promise<{ summary: ExcelData; detailed: ExcelProcessedData }> {
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
 
-            reader.onload = (e) => {
-                try {
-                    const data = e.target?.result;
-                    const workbook = XLSX.read(data, { type: 'binary' });
+        const summary: ExcelData = {};
+        const detailed: ExcelProcessedData = {};
 
-                    const result: ExcelData = {};
-
-                    // Process all tabs from the workbook
-                    workbook.SheetNames.forEach(tabName => {
-                        const worksheet = workbook.Sheets[tabName];
-                        if (worksheet) {
-                            result[tabName] = this.processTabData(worksheet);
-                        }
-                    });
-
-                    resolve(result);
-                } catch (error) {
-                    this.loggingService.logError(
-                        error as Error,
-                        'excel_file_reading',
-                        'CaptainsOrderComponent',
-                        {
-                            fileName: file.name,
-                            processingStep: 'read_excel_file',
-                            allTabs: true
-                        }
-                    );
-                    reject(error);
-                }
-            };
-
-            reader.onerror = () => {
-                const error = new Error('Failed to read file');
-                this.loggingService.logError(
-                    error,
-                    'file_reader_error',
-                    'CaptainsOrderComponent',
-                    {
-                        fileName: file.name,
-                        fileSize: file.size,
-                        fileType: file.type,
-                        readerType: 'FileReader'
-                    }
-                );
-                reject(error);
-            };
-            reader.readAsBinaryString(file);
-        });
-    }
-
-    private readExcelFileWithItems(file: File): Promise<ExcelProcessedData> {
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader();
-
-            reader.onload = (e) => {
-                try {
-                    const data = e.target?.result;
-                    const workbook = XLSX.read(data, { type: 'binary' });
-
-                    const result: ExcelProcessedData = {};
-
-                    // Process all tabs from the workbook
-                    workbook.SheetNames.forEach(tabName => {
-                        const worksheet = workbook.Sheets[tabName];
-                        if (worksheet) {
-                            result[tabName] = this.processTabDataWithItems(worksheet, tabName);
-                        }
-                    });
-
-                    resolve(result);
-                } catch (error) {
-                    this.loggingService.logError(
-                        error as Error,
-                        'excel_file_reading_with_items',
-                        'CaptainsOrderComponent',
-                        {
-                            fileName: file.name,
-                            processingStep: 'read_excel_file_with_items',
-                            allTabs: true
-                        }
-                    );
-                    reject(error);
-                }
-            };
-
-            reader.onerror = () => {
-                const error = new Error('Failed to read file with items');
-                this.loggingService.logError(
-                    error,
-                    'file_reader_error_with_items',
-                    'CaptainsOrderComponent',
-                    {
-                        fileName: file.name,
-                        fileSize: file.size,
-                        fileType: file.type,
-                        readerType: 'FileReader',
-                        processingMode: 'with_items'
-                    }
-                );
-                reject(error);
-            };
-            reader.readAsBinaryString(file);
-        });
-    }
-
-    private detectCurrency(value: string): string | null {
-        if (!value || typeof value !== 'string') return null;
-        const str = value.trim();
-        const strUpper = str.toUpperCase();
-        
-        // Check for specific currency prefixes first (most specific to least specific)
-        // Check both original case and uppercase to catch NZ$, nz$, NZ$ etc.
-        if (strUpper.includes('NZ$') || strUpper.includes('NZD')) return 'NZ$';
-        if (strUpper.includes('A$') || strUpper.includes('AUD')) return 'A$';
-        if (strUpper.includes('C$') || strUpper.includes('CAD')) return 'C$';
-        if (strUpper.includes('S$') || strUpper.includes('SGD')) return 'S$';
-        if (str.includes('€') || strUpper.includes('EUR')) return '€';
-        if (str.includes('£') || strUpper.includes('GBP')) return '£';
-        // Check for generic $ last (only if not already matched by NZ$, A$, C$)
-        // We need to check that $ is not part of NZ$, A$, or C$
-        if (str.includes('$')) {
-            // Make sure it's not NZ$, A$, or C$
-            if (!strUpper.includes('NZ$') && !strUpper.includes('A$') && !strUpper.includes('C$') && !strUpper.includes('S$')) {
-                return '$';
+        for (const tabName of workbook.SheetNames) {
+            const worksheet = workbook.Sheets[tabName];
+            if (!worksheet) {
+                continue;
             }
+            const parsedTab = this.processTab(worksheet, tabName);
+            summary[tabName] = {
+                recordsWithTotal: parsedTab.recordsWithTotal,
+                sumOfTotals: parsedTab.sumOfTotals,
+                currency: parsedTab.currency
+            };
+            detailed[tabName] = {
+                recordsWithTotal: parsedTab.recordsWithTotal,
+                sumOfTotals: parsedTab.sumOfTotals,
+                items: parsedTab.items
+            };
         }
-        if (strUpper.includes('USD')) return '$';
-        
-        return null;
+
+        return { summary, detailed };
     }
 
-    private processTabData(worksheet: XLSX.WorkSheet): TabData {
-        const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: false });
+    private processTab(
+        worksheet: XLSX.WorkSheet,
+        tabName: string
+    ): { recordsWithTotal: number; sumOfTotals: number; currency: string; items: ExcelItemData[] } {
+        const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: false }) as unknown[][];
 
-        let recordsWithTotal = 0;
-        let sumOfTotals = 0;
-
-        // Detect currency from the first price or total value found
-        let detectedCurrency = ''; // Default to empty string
+        let detectedCurrency = '';
         for (let i = 1; i < jsonData.length; i++) {
-            const row = jsonData[i] as any[];
-            if (row && row.length >= 7) {
-                // Check price column (index 5)
-                const priceValue = row[5];
-                if (priceValue) {
-                    const currency = this.detectCurrency(String(priceValue));
-                    if (currency) {
-                        detectedCurrency = currency;
-                        break;
-                    }
+            const row = jsonData[i];
+            if (!row || row.length < 7) {
+                continue;
+            }
+            if (row[5]) {
+                const currency = detectCurrency(String(row[5]));
+                if (currency) {
+                    detectedCurrency = currency;
+                    break;
                 }
-
-                // Also check total column (index 6) if price didn't have currency
-                if (!detectedCurrency) {
-                    const totalValue = row[6];
-                    if (totalValue) {
-                        const currency = this.detectCurrency(String(totalValue));
-                        if (currency) {
-                            detectedCurrency = currency;
-                            break;
-                        }
-                    }
+            }
+            if (row[6]) {
+                const currency = detectCurrency(String(row[6]));
+                if (currency) {
+                    detectedCurrency = currency;
+                    break;
                 }
             }
         }
-
-        // Skip header row (index 0)
-        for (let i = 1; i < jsonData.length; i++) {
-            const row = jsonData[i] as any[];
-
-            // Check if row has enough columns (at least 7 for Total column)
-            if (row && row.length >= 7) {
-                // Skip rows without a description (column B, index 1)
-                const descriptionCell = String(row[1] ?? '').trim();
-                if (!descriptionCell) {
-                    continue;
-                }
-                const totalValue = this.parseNumericValue(row[6]); // Total is column G (index 6)
-
-                if (totalValue > 0) {
-                    recordsWithTotal++;
-                    sumOfTotals += totalValue;
-                }
-            }
-        }
-
-        return {
-            recordsWithTotal,
-            sumOfTotals,
-            currency: detectedCurrency
-        };
-    }
-
-    private processTabDataWithItems(worksheet: XLSX.WorkSheet, tabName: string): { recordsWithTotal: number; sumOfTotals: number; items: ExcelItemData[] } {
-        const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: false });
 
         let recordsWithTotal = 0;
         let sumOfTotals = 0;
         const items: ExcelItemData[] = [];
 
-        // Detect currency from the first price or total value found
-        let detectedCurrency = ''; // Default to empty string
         for (let i = 1; i < jsonData.length; i++) {
-            const row = jsonData[i] as any[];
-            if (row && row.length >= 7) {
-                // Check price column (index 5)
-                const priceValue = row[5];
-                if (priceValue) {
-                    const currency = this.detectCurrency(String(priceValue));
-                    if (currency) {
-                        detectedCurrency = currency;
-                        console.log(`Detected currency for tab ${tabName} from price: ${currency}`);
-                        break;
-                    }
-                }
+            const row = jsonData[i];
+            if (!row || row.length < 7) {
+                continue;
+            }
+            const descriptionCell = String(row[1] ?? '').trim();
+            if (!descriptionCell) {
+                continue;
+            }
 
-                // Also check total column (index 6) if price didn't have currency
-                if (!detectedCurrency) {
-                    const totalValue = row[6];
-                    if (totalValue) {
-                        const currency = this.detectCurrency(String(totalValue));
-                        if (currency) {
-                            detectedCurrency = currency;
-                            console.log(`Detected currency for tab ${tabName} from total: ${currency}`);
-                            break;
-                        }
-                    }
-                }
+            const totalValue = parseNumericValue(row[6] as string | number) ?? 0;
+            if (totalValue > 0) {
+                recordsWithTotal++;
+                sumOfTotals += totalValue;
+
+                items.push({
+                    pos: parseNumericValue(row[0] as string | number) || recordsWithTotal,
+                    description: String(row[1] ?? ''),
+                    remark: String(row[2] ?? ''),
+                    unit: String(row[3] ?? 'EACH'),
+                    qty: parseNumericValue(row[4] as string | number) || 1,
+                    price: parseNumericValue(row[5] as string | number) ?? 0,
+                    total: totalValue,
+                    tabName,
+                    currency: detectedCurrency
+                });
             }
         }
 
-        console.log(`Detected currency for tab ${tabName}: ${detectedCurrency}`);
-
-        // Skip header row (index 0)
-        for (let i = 1; i < jsonData.length; i++) {
-            const row = jsonData[i] as any[];
-
-            // Check if row has enough columns (at least 7 for Total column)
-            if (row && row.length >= 7) {
-                // Skip rows without a description (column B, index 1)
-                const descriptionCell = String(row[1] ?? '').trim();
-                if (!descriptionCell) {
-                    continue;
-                }
-                const totalValue = this.parseNumericValue(row[6]); // Total is column G (index 6)
-
-                if (totalValue > 0) {
-                    recordsWithTotal++;
-                    sumOfTotals += totalValue;
-
-                    // Extract item data (assuming columns: Pos, Description, Remark, Unit, Qty, Price, Total)
-                    const item: ExcelItemData = {
-                        pos: this.parseNumericValue(row[0]) || (recordsWithTotal),
-                        description: String(row[1] || ''),
-                        remark: String(row[2] || ''),
-                        unit: String(row[3] || 'EACH'),
-                        qty: this.parseNumericValue(row[4]) || 1,
-                        price: this.parseNumericValue(row[5]) || 0,
-                        total: totalValue,
-                        tabName: tabName,
-                        currency: detectedCurrency
-                    };
-
-                    items.push(item);
-                }
-            }
-        }
-
-        return {
-            recordsWithTotal,
-            sumOfTotals,
-            items
-        };
-    }
-
-    private parseNumericValue(value: any): number {
-        if (typeof value === 'number') {
-            return value;
-        }
-
-        if (typeof value === 'string') {
-            // Remove currency prefixes first (most specific to least specific), then other symbols
-            let cleaned = value.trim();
-            cleaned = cleaned.replace(/NZ\$/gi, '');
-            cleaned = cleaned.replace(/A\$/gi, '');
-            cleaned = cleaned.replace(/C\$/gi, '');
-            cleaned = cleaned.replace(/S\$/gi, '');
-            cleaned = cleaned.replace(/[€£$,]/g, '');
-            cleaned = cleaned.replace(/SGD/gi, '');
-            const parsed = parseFloat(cleaned);
-            return isNaN(parsed) ? 0 : parsed;
-        }
-
-        return 0;
+        return { recordsWithTotal, sumOfTotals, currency: detectedCurrency, items };
     }
 
     getSummaryTabs(): string[] {
         if (!this.excelData) return [];
-        // Get all tabs except "COVER SHEET"
-        return Object.keys(this.excelData).filter(tab => tab !== 'COVER SHEET');
+        return Object.keys(this.excelData).filter(tab => tab.toUpperCase() !== 'COVER SHEET');
     }
 
     getTotalRecords(): number {
         if (!this.excelData) return 0;
-
-        const tabs = this.getSummaryTabs();
-        return tabs.reduce((total, tab) => {
-            return total + (this.excelData![tab]?.recordsWithTotal || 0);
-        }, 0);
+        return this.getSummaryTabs().reduce((total, tab) => total + (this.excelData![tab]?.recordsWithTotal || 0), 0);
     }
 
     getGrandTotal(): number {
         if (!this.excelData) return 0;
-
-        const tabs = this.getSummaryTabs();
-        return tabs.reduce((total, tab) => {
-            return total + (this.excelData![tab]?.sumOfTotals || 0);
-        }, 0);
+        return this.getSummaryTabs().reduce((total, tab) => total + (this.excelData![tab]?.sumOfTotals || 0), 0);
     }
 
     getPrimaryCurrency(): string {
         if (!this.excelData) return '';
 
-        const tabs = this.getSummaryTabs();
-        const currencyCount: { [key: string]: number } = {};
-        
-        tabs.forEach(tab => {
-            // Only count currency from tabs that exist and have currency defined
-            if (this.excelData![tab] && this.excelData![tab].currency) {
-                const currency = this.excelData![tab].currency;
+        const currencyCount: Record<string, number> = {};
+        for (const tab of this.getSummaryTabs()) {
+            const currency = this.excelData[tab]?.currency;
+            if (currency) {
                 currencyCount[currency] = (currencyCount[currency] || 0) + 1;
             }
-        });
+        }
 
-        // If no currencies found, default to empty string
-        const currencies = Object.keys(currencyCount);
-        if (currencies.length === 0) return '';
-
-        // Find the most common currency
         let maxCount = 0;
-        let mostCommonCurrency = currencies[0];
+        let mostCommonCurrency = '';
         for (const [currency, count] of Object.entries(currencyCount)) {
             if (count > maxCount) {
                 maxCount = count;
                 mostCommonCurrency = currency;
             }
         }
-
         return mostCommonCurrency;
     }
 
     getTabCurrency(tab: string): string {
-        if (!this.excelData || !this.excelData[tab]) return '';
-        return this.excelData[tab].currency || '';
+        return this.excelData?.[tab]?.currency || '';
     }
 }
-

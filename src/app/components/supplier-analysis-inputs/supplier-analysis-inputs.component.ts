@@ -1,9 +1,10 @@
-import { Component, OnInit } from '@angular/core';
-import { CommonModule } from '@angular/common';
+import { Component, OnInit, inject } from '@angular/core';
+
 import { FormsModule } from '@angular/forms';
+import * as XLSX from 'xlsx';
 import { LoggingService } from '../../services/logging.service';
 import { SupplierAnalysisService, SupplierAnalysisFileInfo } from '../../services/supplier-analysis.service';
-import * as XLSX from 'xlsx';
+import { TOP_LEFT_CELL_OPTIONS, isValidCellReference, openFileInNewTab } from '../../utils/file.utils';
 
 interface InputDropzoneSet {
     id: number;
@@ -16,23 +17,24 @@ interface InputDropzoneSet {
 @Component({
     selector: 'app-supplier-analysis-inputs',
     standalone: true,
-    imports: [CommonModule, FormsModule],
+    imports: [FormsModule],
     templateUrl: './supplier-analysis-inputs.component.html',
-    styleUrls: ['./supplier-analysis-inputs.component.scss']
+    styleUrl: './supplier-analysis-inputs.component.scss'
 })
 export class SupplierAnalysisInputsComponent implements OnInit {
+    private readonly loggingService = inject(LoggingService);
+    private readonly supplierAnalysisService = inject(SupplierAnalysisService);
+
+    readonly topLeftCellOptions = TOP_LEFT_CELL_OPTIONS;
+
     dropzoneSets: InputDropzoneSet[] = [];
     isDragging = false;
     isProcessing = false;
+    errorMessage = '';
     instructionsExpanded = false;
     isDraggingFile = false;
     draggedFile: SupplierAnalysisFileInfo | null = null;
     dragOverFile: SupplierAnalysisFileInfo | null = null;
-
-    constructor(
-        private loggingService: LoggingService,
-        private supplierAnalysisService: SupplierAnalysisService
-    ) { }
 
     ngOnInit(): void {
         const fileSets = this.supplierAnalysisService.getFileSets();
@@ -113,15 +115,17 @@ export class SupplierAnalysisInputsComponent implements OnInit {
 
     onFileSelect(event: Event, category: 'Invoice' | 'Supplier Quotations', setIndex: number): void {
         const input = event.target as HTMLInputElement;
-        if (input.files) {
-            this.processFiles(input.files, category, setIndex);
+        if (input.files && input.files.length > 0) {
+            void this.processFiles(input.files, category, setIndex);
+            input.value = '';
         }
     }
 
     async processFiles(fileList: FileList, category: 'Invoice' | 'Supplier Quotations', setIndex: number): Promise<void> {
         this.isProcessing = true;
+        this.errorMessage = '';
         const files = Array.from(fileList).filter(f =>
-            f.name.toLowerCase().endsWith('.xlsx') || 
+            f.name.toLowerCase().endsWith('.xlsx') ||
             f.name.toLowerCase().endsWith('.xls') ||
             f.name.toLowerCase().endsWith('.xlsm')
         );
@@ -140,16 +144,11 @@ export class SupplierAnalysisInputsComponent implements OnInit {
             try {
                 const currentSet = this.dropzoneSets[setIndex];
 
-                // Invoice: only allow 1 file, replace existing
                 if (category === 'Invoice') {
                     currentSet.invoiceFiles = [];
-                    // Process only the first file
-                    if (files.length > 0) {
-                        const fileInfo = await this.analyzeFile(files[0], category);
-                        currentSet.invoiceFiles.push(fileInfo);
-                    }
+                    const fileInfo = await this.analyzeFile(files[0], category);
+                    currentSet.invoiceFiles.push(fileInfo);
                 } else {
-                    // Supplier Quotations: allow multiple files
                     for (const file of files) {
                         const fileInfo = await this.analyzeFile(file, category);
                         currentSet.supplierQuotationFiles.push(fileInfo);
@@ -158,149 +157,110 @@ export class SupplierAnalysisInputsComponent implements OnInit {
 
                 this.loggingService.logDataProcessing('files_processed_successfully', {
                     fileCount: files.length,
-                    category: category,
+                    category,
                     fileNames: files.map(f => f.name),
-                    setIndex: setIndex
+                    setIndex
                 }, 'SupplierAnalysisInputsComponent');
 
-                // Update service with files for this set
                 this.updateServiceFileSet(currentSet);
-                
-                // Expand set if there's a mismatch
-                if (this.hasAnyMismatch(currentSet)) {
+
+                const hasMismatch = this.hasAnyMismatch(currentSet);
+                if (hasMismatch) {
                     currentSet.expanded = true;
+                } else if (this.isSetComplete(currentSet)) {
+                    currentSet.expanded = false;
                 }
 
-                // Check if set is complete and we need to add a new one
-                if (this.isSetComplete(currentSet)) {
-                    currentSet.expanded = false; // Collapse current set
-                    
-                    // Only add new set if this was the last one
-                    if (setIndex === this.dropzoneSets.length - 1) {
-                        this.addNewSet();
-                    }
+                if (this.isSetComplete(currentSet) && setIndex === this.dropzoneSets.length - 1) {
+                    this.addNewSet();
                 }
-
             } catch (error) {
+                this.errorMessage = 'Failed to process one or more Excel files. Please verify the file format.';
                 this.loggingService.logError(error as Error, 'file_processing', 'SupplierAnalysisInputsComponent', {
                     fileCount: files.length,
-                    category: category,
-                    setIndex: setIndex
+                    category,
+                    setIndex
                 });
             }
         }
         this.isProcessing = false;
     }
 
-    private async analyzeFile(file: File, category: 'Invoice' | 'Supplier Quotations'): Promise<SupplierAnalysisFileInfo> {
-        return new Promise((resolve, reject) => {
-            const reader = new FileReader();
+    private countWorksheetRows(worksheet: XLSX.WorkSheet, range: XLSX.Range, topLeftCellRef: XLSX.CellAddress): number {
+        let rowCount = 0;
+        let descriptionColumn = -1;
 
-            reader.onload = (e: any) => {
-                try {
-                    const data = new Uint8Array(e.target.result);
-                    const workbook = XLSX.read(data, { type: 'array' });
-                    const firstSheetName = workbook.SheetNames[0];
-                    const worksheet = workbook.Sheets[firstSheetName];
+        const normalize = (str: string): string =>
+            str.toLowerCase().replace(/[^\w\s]/g, '').replace(/s$/, '').trim();
 
-                    const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                    
-                    // Auto-detect the top left cell of the datatable (similar to captains-request)
-                    const topLeftCell = this.findFirstDataCell(worksheet, range) || 'A1';
-                    const topLeftCellRef = XLSX.utils.decode_cell(topLeftCell);
+        for (let col = topLeftCellRef.c; col <= range.e.c; col++) {
+            const headerCell = worksheet[XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col })];
+            if (headerCell && headerCell.v && normalize(String(headerCell.v)) === 'description') {
+                descriptionColumn = col;
+                break;
+            }
+        }
 
-                    // Count rows starting from the row after topLeftCell
-                    let rowCount = 0;
-                    let descriptionColumn = -1;
-
-                    // Normalize function to match headers
-                    const normalize = (str: string): string => {
-                        return str.toLowerCase()
-                            .replace(/[^\w\s]/g, '') // Remove punctuation
-                            .replace(/s$/, '') // Remove trailing 's'
-                            .trim();
-                    };
-
-                    // Find description column in header row
-                    for (let col = topLeftCellRef.c; col <= range.e.c; col++) {
-                        const headerAddress = XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col });
-                        const headerCell = worksheet[headerAddress];
-                        if (headerCell && headerCell.v) {
-                            const normalizedValue = normalize(String(headerCell.v));
-                            if (normalizedValue === 'description') {
-                                descriptionColumn = col;
-                                break;
-                            }
+        if (descriptionColumn !== -1) {
+            for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
+                const descCell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: descriptionColumn })];
+                const hasDescription = descCell && descCell.v !== null && descCell.v !== undefined && String(descCell.v).trim() !== '';
+                if (hasDescription) {
+                    rowCount++;
+                } else {
+                    let consecutiveEmptyRows = 0;
+                    for (let checkRow = dataRow; checkRow <= Math.min(dataRow + 2, range.e.r); checkRow++) {
+                        const checkCell = worksheet[XLSX.utils.encode_cell({ r: checkRow, c: descriptionColumn })];
+                        if (!checkCell || !checkCell.v || String(checkCell.v).trim() === '') {
+                            consecutiveEmptyRows++;
+                        } else {
+                            break;
                         }
                     }
-
-                    // Count data rows
-                    if (descriptionColumn !== -1) {
-                        for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                            const descAddress = XLSX.utils.encode_cell({ r: dataRow, c: descriptionColumn });
-                            const descCell = worksheet[descAddress];
-                            const hasDescription = descCell && descCell.v !== null && descCell.v !== undefined && String(descCell.v).trim() !== '';
-                            
-                            if (hasDescription) {
-                                rowCount++;
-                            } else {
-                                // Stop counting if we hit consecutive empty rows
-                                let consecutiveEmptyRows = 0;
-                                for (let checkRow = dataRow; checkRow <= Math.min(dataRow + 2, range.e.r); checkRow++) {
-                                    const checkAddress = XLSX.utils.encode_cell({ r: checkRow, c: descriptionColumn });
-                                    const checkCell = worksheet[checkAddress];
-                                    if (!checkCell || !checkCell.v || String(checkCell.v).trim() === '') {
-                                        consecutiveEmptyRows++;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if (consecutiveEmptyRows >= 3) {
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        // Fallback: count rows with any data
-                        for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                            let hasData = false;
-                            for (let col = range.s.c; col <= range.e.c; col++) {
-                                const cellAddress = XLSX.utils.encode_cell({ r: dataRow, c: col });
-                                const cell = worksheet[cellAddress];
-                                if (cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '') {
-                                    hasData = true;
-                                    break;
-                                }
-                            }
-                            if (hasData) {
-                                rowCount++;
-                            } else {
-                                break;
-                            }
-                        }
+                    if (consecutiveEmptyRows >= 3) {
+                        break;
                     }
-
-                    const fileName = file.name;
-
-                    resolve({
-                        fileName,
-                        file,
-                        rowCount,
-                        topLeftCell,
-                        category,
-                        discount: 0
-                    });
-                } catch (error) {
-                    reject(error);
                 }
-            };
+            }
+            return rowCount;
+        }
 
-            reader.onerror = () => {
-                reject(new Error('File reading error'));
-            };
+        for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
+            let hasData = false;
+            for (let col = range.s.c; col <= range.e.c; col++) {
+                const cell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: col })];
+                if (cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '') {
+                    hasData = true;
+                    break;
+                }
+            }
+            if (hasData) {
+                rowCount++;
+            } else {
+                break;
+            }
+        }
+        return rowCount;
+    }
 
-            reader.readAsArrayBuffer(file);
-        });
+    private async analyzeFile(file: File, category: 'Invoice' | 'Supplier Quotations'): Promise<SupplierAnalysisFileInfo> {
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+        const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+        const range = XLSX.utils.decode_range(worksheet?.['!ref'] || 'A1:Z100');
+
+        const topLeftCell = worksheet ? (this.findFirstDataCell(worksheet, range) || 'A1') : 'A1';
+        const topLeftCellRef = XLSX.utils.decode_cell(topLeftCell);
+        const rowCount = worksheet ? this.countWorksheetRows(worksheet, range, topLeftCellRef) : 0;
+
+        return {
+            fileName: file.name,
+            file,
+            rowCount,
+            topLeftCell,
+            category,
+            discount: 0
+        };
     }
 
     private findFirstDataCell(worksheet: XLSX.WorkSheet, range: XLSX.Range): string | undefined {
@@ -347,15 +307,12 @@ export class SupplierAnalysisInputsComponent implements OnInit {
         fileInput?.click();
     }
 
-    getTopLeftCellOptions(): string[] {
-        const options: string[] = [];
-        for (let col = 0; col < 8; col++) {
-            for (let row = 1; row <= 20; row++) {
-                const cellRef = XLSX.utils.encode_cell({ r: row - 1, c: col });
-                options.push(cellRef);
-            }
-        }
-        return options;
+    getTopLeftCellOptions(): readonly string[] {
+        return this.topLeftCellOptions;
+    }
+
+    onDiscountChange(set: InputDropzoneSet): void {
+        this.updateServiceFileSet(set);
     }
 
     onTopLeftCellChange(event: Event, fileInfo: SupplierAnalysisFileInfo, setIndex: number): void {
@@ -379,169 +336,72 @@ export class SupplierAnalysisInputsComponent implements OnInit {
         input.value = value;
         fileInfo.topLeftCell = value;
 
-        if (value && value.trim() !== '' && value !== 'NOT FOUND') {
+        if (isValidCellReference(value)) {
             input.removeAttribute('list');
             void this.reanalyzeFileWithTopLeft(fileInfo, value, setIndex);
-        } else {
+        } else if (!value || value === 'NOT FOUND') {
             fileInfo.rowCount = 0;
         }
     }
 
     validateTopLeftCell(fileInfo: SupplierAnalysisFileInfo): void {
-        const regex = /^[A-Z][0-9]{1,2}$/;
-        if (fileInfo.topLeftCell && fileInfo.topLeftCell !== 'NOT FOUND' && !regex.test(fileInfo.topLeftCell)) {
+        if (fileInfo.topLeftCell && fileInfo.topLeftCell !== 'NOT FOUND' && !isValidCellReference(fileInfo.topLeftCell)) {
             fileInfo.topLeftCell = 'A1';
             fileInfo.rowCount = 0;
         }
     }
 
     private async reanalyzeFileWithTopLeft(fileInfo: SupplierAnalysisFileInfo, topLeftCell: string, setIndex: number): Promise<void> {
-        // Don't reanalyze blank files
         if (fileInfo.isBlank || !fileInfo.file) {
-            return Promise.resolve();
+            return;
         }
 
         this.isProcessing = true;
         try {
-            return new Promise((resolve) => {
-                const reader = new FileReader();
+            const buffer = await fileInfo.file.arrayBuffer();
+            const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+            const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+            if (worksheet) {
+                const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
+                const topLeftCellRef = isValidCellReference(topLeftCell)
+                    ? XLSX.utils.decode_cell(topLeftCell.toUpperCase())
+                    : { c: 0, r: 0 };
 
-                reader.onload = (e: any) => {
-                    try {
-                        const data = new Uint8Array(e.target.result);
-                        const workbook = XLSX.read(data, { type: 'array' });
-                        const firstSheetName = workbook.SheetNames[0];
-                        const worksheet = workbook.Sheets[firstSheetName];
+                fileInfo.topLeftCell = topLeftCell;
+                fileInfo.rowCount = this.countWorksheetRows(worksheet, range, topLeftCellRef);
 
-                        const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                        let topLeftCellRef: XLSX.CellAddress;
-                        
-                        try {
-                            topLeftCellRef = XLSX.utils.decode_cell(topLeftCell);
-                        } catch {
-                            topLeftCellRef = XLSX.utils.decode_cell('A1');
-                        }
-
-                        // Count rows starting from the row after topLeftCell
-                        let rowCount = 0;
-                        let descriptionColumn = -1;
-
-                        // Normalize function to match headers
-                        const normalize = (str: string): string => {
-                            return str.toLowerCase()
-                                .replace(/[^\w\s]/g, '') // Remove punctuation
-                                .replace(/s$/, '') // Remove trailing 's'
-                                .trim();
-                        };
-
-                        // Find description column in header row
-                        for (let col = topLeftCellRef.c; col <= range.e.c; col++) {
-                            const headerAddress = XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col });
-                            const headerCell = worksheet[headerAddress];
-                            if (headerCell && headerCell.v) {
-                                const normalizedValue = normalize(String(headerCell.v));
-                                if (normalizedValue === 'description') {
-                                    descriptionColumn = col;
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Count data rows
-                        if (descriptionColumn !== -1) {
-                            for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                                const descAddress = XLSX.utils.encode_cell({ r: dataRow, c: descriptionColumn });
-                                const descCell = worksheet[descAddress];
-                                const hasDescription = descCell && descCell.v !== null && descCell.v !== undefined && String(descCell.v).trim() !== '';
-                                
-                                if (hasDescription) {
-                                    rowCount++;
-                                } else {
-                                    // Stop counting if we hit consecutive empty rows
-                                    let consecutiveEmptyRows = 0;
-                                    for (let checkRow = dataRow; checkRow <= Math.min(dataRow + 2, range.e.r); checkRow++) {
-                                        const checkAddress = XLSX.utils.encode_cell({ r: checkRow, c: descriptionColumn });
-                                        const checkCell = worksheet[checkAddress];
-                                        if (!checkCell || !checkCell.v || String(checkCell.v).trim() === '') {
-                                            consecutiveEmptyRows++;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                    if (consecutiveEmptyRows >= 3) {
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            // Fallback: count rows with any data
-                            for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                                let hasData = false;
-                                for (let col = range.s.c; col <= range.e.c; col++) {
-                                    const cellAddress = XLSX.utils.encode_cell({ r: dataRow, c: col });
-                                    const cell = worksheet[cellAddress];
-                                    if (cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '') {
-                                        hasData = true;
-                                        break;
-                                    }
-                                }
-                                if (hasData) {
-                                    rowCount++;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-
-                        fileInfo.topLeftCell = topLeftCell;
-                        fileInfo.rowCount = rowCount;
-
-                        // Update service
-                        this.updateServiceFileSet(this.dropzoneSets[setIndex]);
-
-                        this.loggingService.logUserAction('top_left_cell_changed', {
-                            fileName: fileInfo.fileName,
-                            newTopLeftCell: topLeftCell,
-                            rowCount: rowCount
-                        }, 'SupplierAnalysisInputsComponent');
-
-                        resolve();
-                    } catch (error) {
-                        this.loggingService.logError(error as Error, 'reanalyze_file_error', 'SupplierAnalysisInputsComponent', {
-                            fileName: fileInfo.fileName,
-                            topLeftCell: topLeftCell
-                        });
-                        resolve();
-                    }
-                };
-
-                reader.onerror = () => {
-                    this.loggingService.logError(new Error('File reading error'), 'file_reader_error', 'SupplierAnalysisInputsComponent');
-                    resolve();
-                };
-
-                if (fileInfo.file) {
-                    reader.readAsArrayBuffer(fileInfo.file);
-                } else {
-                    resolve();
+                const currentSet = this.dropzoneSets[setIndex];
+                this.updateServiceFileSet(currentSet);
+                if (this.hasAnyMismatch(currentSet)) {
+                    currentSet.expanded = true;
                 }
+
+                this.loggingService.logUserAction('top_left_cell_changed', {
+                    fileName: fileInfo.fileName,
+                    newTopLeftCell: topLeftCell,
+                    rowCount: fileInfo.rowCount
+                }, 'SupplierAnalysisInputsComponent');
+            }
+        } catch (error) {
+            this.loggingService.logError(error as Error, 'reanalyze_file_error', 'SupplierAnalysisInputsComponent', {
+                fileName: fileInfo.fileName,
+                topLeftCell
             });
         } finally {
             this.isProcessing = false;
         }
     }
 
-    removeFile(fileName: string, category: 'Invoice' | 'Supplier Quotations', setIndex: number): void {
+    removeFile(fileToRemove: SupplierAnalysisFileInfo, setIndex: number): void {
         const set = this.dropzoneSets[setIndex];
-        if (category === 'Invoice') {
-            set.invoiceFiles = set.invoiceFiles.filter(f => f.fileName !== fileName);
+        if (fileToRemove.category === 'Invoice') {
+            set.invoiceFiles = set.invoiceFiles.filter(f => f !== fileToRemove);
         } else {
-            set.supplierQuotationFiles = set.supplierQuotationFiles.filter(f => f.fileName !== fileName);
+            set.supplierQuotationFiles = set.supplierQuotationFiles.filter(f => f !== fileToRemove);
         }
-        
+
         this.updateServiceFileSet(set);
-        
-        // Expand set if there's a mismatch after removal
+
         if (this.hasAnyMismatch(set)) {
             set.expanded = true;
         }
@@ -588,8 +448,7 @@ export class SupplierAnalysisInputsComponent implements OnInit {
         });
     }
 
-    async openFile(fileInfo: SupplierAnalysisFileInfo): Promise<void> {
-        // Don't open blank files
+    openFile(fileInfo: SupplierAnalysisFileInfo): void {
         if (fileInfo.isBlank || !fileInfo.file) {
             return;
         }
@@ -600,12 +459,7 @@ export class SupplierAnalysisInputsComponent implements OnInit {
             category: fileInfo.category
         }, 'SupplierAnalysisInputsComponent');
 
-        const url = URL.createObjectURL(fileInfo.file);
-        window.open(url, '_blank');
-
-        setTimeout(() => {
-            URL.revokeObjectURL(url);
-        }, 1000);
+        openFileInNewTab(fileInfo.file);
     }
 
     hasInvoiceFiles(set: InputDropzoneSet): boolean {
@@ -728,9 +582,11 @@ export class SupplierAnalysisInputsComponent implements OnInit {
             return;
         }
 
-        // Count existing blank columns for naming
-        const blankCount = set.supplierQuotationFiles.filter(f => f.isBlank).length;
-        const blankNumber = blankCount + 1;
+        const existingBlankNames = new Set(set.supplierQuotationFiles.filter(f => f.isBlank).map(f => f.fileName));
+        let blankNumber = 1;
+        while (existingBlankNames.has(`Blank Column ${blankNumber}`)) {
+            blankNumber++;
+        }
 
         // Create blank file info
         const blankFileInfo: SupplierAnalysisFileInfo = {

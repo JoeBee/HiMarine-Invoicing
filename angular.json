@@ -15,7 +15,7 @@
             "prefix": "app",
             "architect": {
                 "build": {
-                    "builder": "@angular-devkit/build-angular:application",
+                    "builder": "@angular/build:application",
                     "options": {
                         "outputPath": "dist/hi-marine-invoicing",
                         "index": "src/index.html",
@@ -41,20 +41,19 @@
                         ],
                         "scripts": [],
                         "allowedCommonJsDependencies": [
-                            "file-saver",
                             "exceljs",
                             "jszip",
-                            "xlsx",
-                            "jspdf",
-                            "html2canvas",
-                            "canvg",
-                            "rgbcolor",
-                            "raf",
-                            "core-js"
+                            "xlsx"
                         ]
                     },
                     "configurations": {
                         "production": {
+                            "fileReplacements": [
+                                {
+                                    "replace": "src/environments/environment.ts",
+                                    "with": "src/environments/environment.prod.ts"
+                                }
+                            ],
                             "budgets": [
                                 {
                                     "type": "initial",
@@ -63,8 +62,8 @@
                                 },
                                 {
                                     "type": "anyComponentStyle",
-                                    "maximumWarning": "40kB",
-                                    "maximumError": "50kB"
+                                    "maximumWarning": "26kB",
+                                    "maximumError": "32kB"
                                 }
                             ],
                             "outputHashing": "all"
@@ -78,7 +77,7 @@
                     "defaultConfiguration": "production"
                 },
                 "serve": {
-                    "builder": "@angular-devkit/build-angular:dev-server",
+                    "builder": "@angular/build:dev-server",
                     "options": {
                         "open": true,
                         "host": "localhost",

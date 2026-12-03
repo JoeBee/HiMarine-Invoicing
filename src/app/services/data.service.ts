@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import { BehaviorSubject, Observable } from 'rxjs';
 import * as XLSX from 'xlsx';
+import { isValidCellReference } from '../utils/file.utils';
 
 export interface SupplierFileInfo {
     fileName: string;
@@ -15,8 +16,8 @@ export interface SupplierFileInfo {
     remarksHeader: string;
     rowCount: number;
     file: File;
-    hasData?: boolean; // Track if file has data after processing
-    category?: string; // Track which drop-zone the file was dropped on
+    hasData?: boolean;
+    category?: string;
 }
 
 export interface ProcessedDataRow {
@@ -26,10 +27,10 @@ export interface ProcessedDataRow {
     unit: string;
     remarks: string;
     count: number;
-    included: boolean; // Track if row is included in the final output
-    category?: string; // Track which drop-zone the file was dropped on
-    originalData?: any[]; // Store original row data from XLSX
-    originalHeaders?: string[]; // Store original column headers
+    included: boolean;
+    category?: string;
+    originalData?: unknown[];
+    originalHeaders?: string[];
 }
 
 export interface ExcelItemData {
@@ -59,6 +60,14 @@ const DEFAULT_PRICE_DIVIDERS: PriceDividerMap = {
     Provisions: 0.9
 };
 
+const DESCRIPTION_KEYWORDS = [
+    'description', 'descrption', 'product', 'item', 'name',
+    'product description', 'product description (en)'
+];
+const PRICE_KEYWORDS = ['price', 'cost', 'unit aud', 'value', 'precio'];
+const UNIT_EXACT_VALUES = new Set(['unit', 'units', 'uom', 'uoms', 'u.m.', 'um', 'u.o.m.', 'u m']);
+const REMARKS_KEYWORDS = ['remark', 'comment', 'comentarios', 'presentation'];
+
 @Injectable({
     providedIn: 'root'
 })
@@ -66,7 +75,7 @@ export class DataService {
     private supplierFilesSubject = new BehaviorSubject<SupplierFileInfo[]>([]);
     private processedDataSubject = new BehaviorSubject<ProcessedDataRow[]>([]);
     private priceDividerSubject = new BehaviorSubject<PriceDividerMap>({ ...DEFAULT_PRICE_DIVIDERS });
-    private separateFreshProvisionsSubject = new BehaviorSubject<boolean>(false); // Default to "Do not Separate"
+    private separateFreshProvisionsSubject = new BehaviorSubject<boolean>(false);
     private excelDataSubject = new BehaviorSubject<ExcelProcessedData | null>(null);
 
     supplierFiles$: Observable<SupplierFileInfo[]> = this.supplierFilesSubject.asObservable();
@@ -75,236 +84,240 @@ export class DataService {
     separateFreshProvisions$: Observable<boolean> = this.separateFreshProvisionsSubject.asObservable();
     excelData$: Observable<ExcelProcessedData | null> = this.excelDataSubject.asObservable();
 
-    constructor() { }
+    async addSupplierFiles(files: File[], category?: string): Promise<void> {
+        const currentFiles = this.supplierFilesSubject.value;
+        const newFileInfos: SupplierFileInfo[] = [];
 
-    addSupplierFiles(files: File[], category?: string): Promise<void> {
-        return new Promise(async (resolve) => {
-            const currentFiles = this.supplierFilesSubject.value;
-            const newFileInfos: SupplierFileInfo[] = [];
+        for (const file of files) {
+            const fileInfo = await this.analyzeFile(file, undefined, category);
+            newFileInfos.push(fileInfo);
+        }
 
-            for (const file of files) {
-                const fileInfo = await this.analyzeFile(file);
-                fileInfo.category = category;
-                newFileInfos.push(fileInfo);
-            }
-
-            this.supplierFilesSubject.next([...currentFiles, ...newFileInfos]);
-            resolve();
-        });
+        this.supplierFilesSubject.next([...currentFiles, ...newFileInfos]);
     }
 
-    private async analyzeFile(file: File): Promise<SupplierFileInfo> {
-        return new Promise((resolve) => {
-            const reader = new FileReader();
+    private isCellNonEmpty(cell: XLSX.CellObject | undefined): boolean {
+        return Boolean(cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '');
+    }
 
-            reader.onload = (e: any) => {
-                const data = new Uint8Array(e.target.result);
-                const workbook = XLSX.read(data, { type: 'array' });
-                const firstSheetName = workbook.SheetNames[0];
-                const worksheet = workbook.Sheets[firstSheetName];
+    private detectHeaderColumns(
+        worksheet: XLSX.WorkSheet,
+        headerRow: number,
+        range: XLSX.Range
+    ): {
+        descriptionColumn: string;
+        priceColumn: string;
+        unitColumn: string;
+        remarksColumn: string;
+        descriptionHeader: string;
+        priceHeader: string;
+        unitHeader: string;
+        remarksHeader: string;
+    } {
+        let descriptionColumn = 'NOT FOUND';
+        let priceColumn = 'NOT FOUND';
+        let unitColumn = 'NOT FOUND';
+        let remarksColumn = 'NOT FOUND';
+        let descriptionHeader = 'NOT FOUND';
+        let priceHeader = 'NOT FOUND';
+        let unitHeader = 'NOT FOUND';
+        let remarksHeader = 'NOT FOUND';
 
-                // Find the top-left cell of the data table
-                const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                let topLeftCell = 'NOT FOUND';
-                let descriptionColumn = 'NOT FOUND';
-                let priceColumn = 'NOT FOUND';
-                let unitColumn = 'NOT FOUND';
-                let remarksColumn = 'NOT FOUND';
-                let descriptionHeader = '';
-                let priceHeader = '';
-                let unitHeader = '';
-                let remarksHeader = '';
-                let rowCount = 0;
+        for (let col = range.s.c; col <= range.e.c; col++) {
+            const headerCell = worksheet[XLSX.utils.encode_cell({ r: headerRow, c: col })];
+            if (!headerCell || !headerCell.v) {
+                continue;
+            }
+            const headerText = String(headerCell.v);
+            const headerValue = headerText.toLowerCase().trim();
 
-                // Look for the first row containing "description", "descrption", or "item"
-                for (let row = range.s.r; row <= range.e.r; row++) {
-                    let foundHeaderRow = false;
+            if (DESCRIPTION_KEYWORDS.some(kw => headerValue.includes(kw))) {
+                descriptionColumn = XLSX.utils.encode_col(col);
+                descriptionHeader = headerText;
+            }
+            if (headerValue.length < 25 && PRICE_KEYWORDS.some(kw => headerValue.includes(kw))) {
+                priceColumn = XLSX.utils.encode_col(col);
+                priceHeader = headerText;
+            }
+            if (UNIT_EXACT_VALUES.has(headerValue)) {
+                unitColumn = XLSX.utils.encode_col(col);
+                unitHeader = headerText;
+            }
+            if (REMARKS_KEYWORDS.some(kw => headerValue.includes(kw))) {
+                remarksColumn = XLSX.utils.encode_col(col);
+                remarksHeader = headerText;
+            }
+        }
 
-                    // Check all cells in this row for header keywords
-                    for (let col = range.s.c; col <= range.e.c; col++) {
-                        const cellAddress = XLSX.utils.encode_cell({ r: row, c: col });
-                        const cell = worksheet[cellAddress];
+        return {
+            descriptionColumn,
+            priceColumn,
+            unitColumn,
+            remarksColumn,
+            descriptionHeader,
+            priceHeader,
+            unitHeader,
+            remarksHeader
+        };
+    }
 
-                        if (cell && cell.v) {
-                            const cellValue = String(cell.v).toLowerCase();
+    private countDataRows(
+        worksheet: XLSX.WorkSheet,
+        headerRow: number,
+        range: XLSX.Range,
+        descriptionColumn: string,
+        priceColumn: string,
+        fallbackAnyData: boolean
+    ): number {
+        let rowCount = 0;
 
+        if (descriptionColumn !== 'NOT FOUND' && priceColumn !== 'NOT FOUND') {
+            const descColIndex = XLSX.utils.decode_col(descriptionColumn);
+            const priceColIndex = XLSX.utils.decode_col(priceColumn);
+            let consecutiveBlankDescriptions = 0;
 
-                            if (cellValue.length > 25) {
-                                // console.log("cellValue", cellValue);
-                                // skip rows with less than 25 characters
-                                // continue;
-                            }
-                            else if (cellValue.includes('description') ||
-                                cellValue.includes('descrption') ||
-                                cellValue.includes('product') ||
-                                cellValue.includes('item') ||
-                                cellValue.includes('name') ||
-                                cellValue.includes('product description') ||
-                                cellValue.includes('product description (en)')) {
+            for (let dataRow = headerRow + 1; dataRow <= range.e.r; dataRow++) {
+                const descCell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: descColIndex })];
+                const priceCell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: priceColIndex })];
+                const hasDescription = this.isCellNonEmpty(descCell);
+                const hasPrice = this.isCellNonEmpty(priceCell);
 
-                                // console.log("cellValue", cellValue);
-
-                                // This is our header row - find the top left corner
-                                topLeftCell = XLSX.utils.encode_cell({ r: row, c: range.s.c });
-                                foundHeaderRow = true;
-
-                                // Look for description and price columns in this header row
-                                for (let searchCol = range.s.c; searchCol <= range.e.c; searchCol++) {
-                                    const headerAddress = XLSX.utils.encode_cell({ r: row, c: searchCol });
-                                    const headerCell = worksheet[headerAddress];
-
-                                    if (headerCell && headerCell.v) {
-                                        const headerValue = String(headerCell.v)
-                                            .toLowerCase().trim();
-                                        const headerText = String(headerCell.v);
-
-
-                                        if (headerValue.includes('description') || headerValue.includes('descrption') ||
-                                            headerValue.includes('item') || headerValue.includes('product') ||
-                                            headerValue.includes('name') || headerValue.includes('product description') ||
-                                            headerValue.includes('product description (en)')) {
-                                            descriptionColumn = XLSX.utils.encode_col(searchCol);
-                                            descriptionHeader = headerText;
-                                        }
-
-                                        if ((headerValue.includes('price') ||
-                                            headerValue.includes('cost') ||
-                                            headerValue.includes('unit aud') ||
-                                            headerValue.includes('value') ||
-                                            headerValue.includes('precio')) && headerValue.length < 25) {
-                                            priceColumn = XLSX.utils.encode_col(searchCol);
-                                            priceHeader = headerText;
-                                        }
-
-                                        if (headerValue === 'unit' ||
-                                            headerValue === 'units' ||
-                                            headerValue === 'uom' ||
-                                            headerValue === 'uoms' ||
-                                            headerValue === 'u.m.' ||
-                                            headerValue === 'um' ||
-                                            headerValue === 'u.o.m.' ||
-                                            headerValue === 'u m') {
-                                            unitColumn = XLSX.utils.encode_col(searchCol);
-                                            unitHeader = headerText;
-                                        }
-
-                                        if (headerValue.includes('remark') ||
-                                            headerValue.includes('comment') ||
-                                            headerValue.includes('comentarios') ||
-                                            headerValue.includes('presentation')) {
-                                            remarksColumn = XLSX.utils.encode_col(searchCol);
-                                            remarksHeader = headerText;
-                                        }
-                                    }
-                                }
-
-                                // If columns were not found, set them to "NOT FOUND"
-                                if (descriptionColumn === 'NOT FOUND') {
-                                    descriptionHeader = 'NOT FOUND';
-                                }
-                                if (priceColumn === 'NOT FOUND') {
-                                    priceHeader = 'NOT FOUND';
-                                }
-                                if (unitColumn === 'NOT FOUND') {
-                                    unitHeader = 'NOT FOUND';
-                                }
-                                if (remarksColumn === 'NOT FOUND') {
-                                    remarksHeader = 'NOT FOUND';
-                                }
-
-                                // Count data rows (excluding header row) - only if columns were found
-                                if (descriptionColumn !== 'NOT FOUND' && priceColumn !== 'NOT FOUND') {
-                                    const descColIndex = XLSX.utils.decode_col(descriptionColumn);
-                                    const priceColIndex = XLSX.utils.decode_col(priceColumn);
-                                    let consecutiveBlankDescriptions = 0;
-
-                                    for (let dataRow = row + 1; dataRow <= range.e.r; dataRow++) {
-                                        const descAddress = XLSX.utils.encode_cell({ r: dataRow, c: descColIndex });
-                                        const priceAddress = XLSX.utils.encode_cell({ r: dataRow, c: priceColIndex });
-
-                                        const descCell = worksheet[descAddress];
-                                        const priceCell = worksheet[priceAddress];
-
-                                        const hasDescription = descCell && descCell.v && String(descCell.v).trim() !== '';
-                                        const hasPrice = priceCell && priceCell.v && String(priceCell.v).trim() !== '';
-
-                                        // Check for 3 consecutive blank descriptions
-                                        if (!hasDescription) {
-                                            consecutiveBlankDescriptions++;
-                                            if (consecutiveBlankDescriptions >= 3) {
-                                                break;
-                                            }
-                                            continue;
-                                        }
-
-                                        // Reset consecutive blank descriptions counter when we find a description
-                                        consecutiveBlankDescriptions = 0;
-
-                                        // Check if this row has only description (no price)
-                                        if (hasDescription && !hasPrice) {
-                                            // Look ahead to the next row
-                                            const nextRow = dataRow + 1;
-                                            let shouldExcludeAndStop = false;
-
-                                            if (nextRow <= range.e.r) {
-                                                const nextDescAddress = XLSX.utils.encode_cell({ r: nextRow, c: descColIndex });
-                                                const nextPriceAddress = XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex });
-                                                const nextDescCell = worksheet[nextDescAddress];
-                                                const nextPriceCell = worksheet[nextPriceAddress];
-
-                                                const nextHasDescription = nextDescCell && nextDescCell.v && String(nextDescCell.v).trim() !== '';
-                                                const nextHasPrice = nextPriceCell && nextPriceCell.v && String(nextPriceCell.v).trim() !== '';
-
-                                                // If next row has no price and no description, exclude current row and stop
-                                                if (!nextHasPrice && !nextHasDescription) {
-                                                    shouldExcludeAndStop = true;
-                                                }
-                                            } else {
-                                                // If we're at the end of the range and this row only has description (no price),
-                                                // exclude it as it's likely not a valid data row
-                                                shouldExcludeAndStop = true;
-                                            }
-
-                                            if (shouldExcludeAndStop) {
-                                                break;
-                                            }
-                                        }
-
-                                        // Count this row
-                                        rowCount++;
-                                    }
-                                }
-
-                                break;
-                            }
-                        }
+                if (!hasDescription) {
+                    consecutiveBlankDescriptions++;
+                    if (consecutiveBlankDescriptions >= 3) {
+                        break;
                     }
+                    continue;
+                }
 
-                    if (foundHeaderRow) {
+                consecutiveBlankDescriptions = 0;
+
+                if (!hasPrice) {
+                    const nextRow = dataRow + 1;
+                    if (nextRow > range.e.r) {
+                        break;
+                    }
+                    const nextHasDesc = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: descColIndex })]);
+                    const nextHasPrice = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex })]);
+                    if (!nextHasDesc && !nextHasPrice) {
                         break;
                     }
                 }
 
-                const fileName = file.name.replace(/\.[^/.]+$/, ''); // Remove extension
+                rowCount++;
+            }
+            return rowCount;
+        }
 
-                resolve({
-                    fileName,
-                    topLeftCell,
-                    descriptionColumn,
-                    priceColumn,
-                    unitColumn,
-                    remarksColumn,
-                    descriptionHeader,
-                    priceHeader,
-                    unitHeader,
-                    remarksHeader,
-                    rowCount,
-                    file
-                });
+        if (!fallbackAnyData) {
+            return 0;
+        }
+
+        let consecutiveBlankRows = 0;
+        for (let dataRow = headerRow + 1; dataRow <= range.e.r; dataRow++) {
+            let hasData = false;
+            for (let col = range.s.c; col <= range.e.c; col++) {
+                if (this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: dataRow, c: col })])) {
+                    hasData = true;
+                    break;
+                }
+            }
+            if (hasData) {
+                rowCount++;
+                consecutiveBlankRows = 0;
+            } else {
+                consecutiveBlankRows++;
+                if (consecutiveBlankRows >= 3) {
+                    break;
+                }
+            }
+        }
+        return rowCount;
+    }
+
+    private async analyzeFile(file: File, explicitTopLeftCell?: string, category?: string): Promise<SupplierFileInfo> {
+        const fileName = file.name.replace(/\.[^/.]+$/, '');
+        const fallbackInfo: SupplierFileInfo = {
+            fileName,
+            topLeftCell: explicitTopLeftCell || 'NOT FOUND',
+            descriptionColumn: 'NOT FOUND',
+            priceColumn: 'NOT FOUND',
+            unitColumn: 'NOT FOUND',
+            remarksColumn: 'NOT FOUND',
+            descriptionHeader: 'NOT FOUND',
+            priceHeader: 'NOT FOUND',
+            unitHeader: 'NOT FOUND',
+            remarksHeader: 'NOT FOUND',
+            rowCount: 0,
+            file,
+            category
+        };
+
+        try {
+            const buffer = await file.arrayBuffer();
+            const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+            const firstSheetName = workbook.SheetNames[0];
+            const worksheet = workbook.Sheets[firstSheetName];
+            if (!worksheet) {
+                return fallbackInfo;
+            }
+
+            const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
+            let headerRow = -1;
+            let topLeftCell = 'NOT FOUND';
+
+            if (explicitTopLeftCell) {
+                topLeftCell = explicitTopLeftCell;
+                try {
+                    headerRow = isValidCellReference(explicitTopLeftCell)
+                        ? XLSX.utils.decode_cell(explicitTopLeftCell.toUpperCase()).r
+                        : 0;
+                } catch {
+                    headerRow = 0;
+                }
+            } else {
+                for (let row = range.s.r; row <= range.e.r && headerRow === -1; row++) {
+                    for (let col = range.s.c; col <= range.e.c; col++) {
+                        const cell = worksheet[XLSX.utils.encode_cell({ r: row, c: col })];
+                        if (!cell || !cell.v) {
+                            continue;
+                        }
+                        const cellValue = String(cell.v).toLowerCase();
+                        if (cellValue.length <= 25 && DESCRIPTION_KEYWORDS.some(kw => cellValue.includes(kw))) {
+                            headerRow = row;
+                            topLeftCell = XLSX.utils.encode_cell({ r: row, c: range.s.c });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (headerRow === -1) {
+                return fallbackInfo;
+            }
+
+            const detected = this.detectHeaderColumns(worksheet, headerRow, range);
+            const rowCount = this.countDataRows(
+                worksheet,
+                headerRow,
+                range,
+                detected.descriptionColumn,
+                detected.priceColumn,
+                Boolean(explicitTopLeftCell)
+            );
+
+            return {
+                fileName,
+                topLeftCell,
+                ...detected,
+                rowCount,
+                file,
+                category
             };
-
-            reader.readAsArrayBuffer(file);
-        });
+        } catch (error) {
+            console.error(`Failed to analyze supplier file "${file.name}":`, error);
+            return fallbackInfo;
+        }
     }
 
     async processSupplierFiles(): Promise<void> {
@@ -315,144 +328,113 @@ export class DataService {
         for (const fileInfo of supplierFiles) {
             const rowData = await this.extractDataFromFile(fileInfo);
             allData.push(...rowData);
-
-            // Update the file info to track if it has data
-            const updatedFileInfo: SupplierFileInfo = {
+            updatedSupplierFiles.push({
                 ...fileInfo,
                 hasData: rowData.length > 0
-            };
-            updatedSupplierFiles.push(updatedFileInfo);
+            });
         }
 
-        // Update supplier files with processing status
         this.supplierFilesSubject.next(updatedSupplierFiles);
-
-        // Data is not sorted here - maintains original upload order
         this.processedDataSubject.next(allData);
     }
 
     private async extractDataFromFile(fileInfo: SupplierFileInfo): Promise<ProcessedDataRow[]> {
-        return new Promise((resolve) => {
-            const reader = new FileReader();
+        if (
+            !isValidCellReference(fileInfo.topLeftCell) ||
+            fileInfo.descriptionColumn === 'NOT FOUND'
+        ) {
+            return [];
+        }
 
-            reader.onload = (e: any) => {
-                const data = new Uint8Array(e.target.result);
-                const workbook = XLSX.read(data, { type: 'array' });
-                const firstSheetName = workbook.SheetNames[0];
-                const worksheet = workbook.Sheets[firstSheetName];
+        try {
+            const buffer = await fileInfo.file.arrayBuffer();
+            const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+            const firstSheetName = workbook.SheetNames[0];
+            const worksheet = workbook.Sheets[firstSheetName];
+            if (!worksheet) {
+                return [];
+            }
 
-                const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                const topLeftCellRef = XLSX.utils.decode_cell(fileInfo.topLeftCell);
-                const descColIndex = XLSX.utils.decode_col(fileInfo.descriptionColumn);
-                const priceColIndex = XLSX.utils.decode_col(fileInfo.priceColumn);
-                const unitColIndex = XLSX.utils.decode_col(fileInfo.unitColumn);
-                const remarksColIndex = XLSX.utils.decode_col(fileInfo.remarksColumn);
+            const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
+            const topLeftCellRef = XLSX.utils.decode_cell(fileInfo.topLeftCell.toUpperCase());
+            const descColIndex = XLSX.utils.decode_col(fileInfo.descriptionColumn);
+            const priceColIndex = fileInfo.priceColumn !== 'NOT FOUND' ? XLSX.utils.decode_col(fileInfo.priceColumn) : -1;
+            const unitColIndex = fileInfo.unitColumn !== 'NOT FOUND' ? XLSX.utils.decode_col(fileInfo.unitColumn) : -1;
+            const remarksColIndex = fileInfo.remarksColumn !== 'NOT FOUND' ? XLSX.utils.decode_col(fileInfo.remarksColumn) : -1;
 
-                const rows: ProcessedDataRow[] = [];
+            const originalHeaders: string[] = [];
+            for (let col = range.s.c; col <= range.e.c; col++) {
+                const headerCell = worksheet[XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col })];
+                originalHeaders.push(headerCell && headerCell.v ? String(headerCell.v) : '');
+            }
 
-                // Extract original headers from the header row
-                const originalHeaders: string[] = [];
+            const rows: ProcessedDataRow[] = [];
+            let consecutiveBlankDescriptions = 0;
+
+            for (let row = topLeftCellRef.r + 1; row <= range.e.r; row++) {
+                const descCell = worksheet[XLSX.utils.encode_cell({ r: row, c: descColIndex })];
+                const priceCell = priceColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: priceColIndex })] : undefined;
+                const unitCell = unitColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: unitColIndex })] : undefined;
+                const remarksCell = remarksColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: remarksColIndex })] : undefined;
+
+                const hasDescription = this.isCellNonEmpty(descCell);
+                const hasPrice = this.isCellNonEmpty(priceCell);
+
+                if (!hasDescription) {
+                    consecutiveBlankDescriptions++;
+                    if (consecutiveBlankDescriptions >= 3) {
+                        break;
+                    }
+                    continue;
+                }
+
+                consecutiveBlankDescriptions = 0;
+
+                if (!hasPrice && priceColIndex >= 0) {
+                    const nextRow = row + 1;
+                    if (nextRow > range.e.r) {
+                        break;
+                    }
+                    const nextHasDesc = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: descColIndex })]);
+                    const nextHasPrice = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex })]);
+                    if (!nextHasDesc && !nextHasPrice) {
+                        break;
+                    }
+                }
+
+                const originalRowData: unknown[] = [];
                 for (let col = range.s.c; col <= range.e.c; col++) {
-                    const headerAddress = XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col });
-                    const headerCell = worksheet[headerAddress];
-                    originalHeaders.push(headerCell && headerCell.v ? String(headerCell.v) : '');
+                    const cell = worksheet[XLSX.utils.encode_cell({ r: row, c: col })];
+                    originalRowData.push(cell && cell.v !== undefined && cell.v !== null ? cell.v : '');
                 }
 
-                // Start from the row after the header
-                let consecutiveBlankDescriptions = 0;
-
-                for (let row = topLeftCellRef.r + 1; row <= range.e.r; row++) {
-                    const descAddress = XLSX.utils.encode_cell({ r: row, c: descColIndex });
-                    const priceAddress = XLSX.utils.encode_cell({ r: row, c: priceColIndex });
-                    const unitAddress = XLSX.utils.encode_cell({ r: row, c: unitColIndex });
-                    const remarksAddress = XLSX.utils.encode_cell({ r: row, c: remarksColIndex });
-
-                    const descCell = worksheet[descAddress];
-                    const priceCell = worksheet[priceAddress];
-                    const unitCell = worksheet[unitAddress];
-                    const remarksCell = worksheet[remarksAddress];
-
-                    const hasDescription = descCell && descCell.v && String(descCell.v).trim() !== '';
-                    const hasPrice = priceCell && priceCell.v && String(priceCell.v).trim() !== '';
-
-                    // Check for 3 consecutive blank descriptions
-                    if (!hasDescription) {
-                        consecutiveBlankDescriptions++;
-                        if (consecutiveBlankDescriptions >= 3) {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    // Reset consecutive blank descriptions counter when we find a description
-                    consecutiveBlankDescriptions = 0;
-
-                    // Check if this row has only description (no price)
-                    if (hasDescription && !hasPrice) {
-                        // Look ahead to the next row
-                        const nextRow = row + 1;
-                        let shouldExcludeAndStop = false;
-
-                        if (nextRow <= range.e.r) {
-                            const nextDescAddress = XLSX.utils.encode_cell({ r: nextRow, c: descColIndex });
-                            const nextPriceAddress = XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex });
-                            const nextDescCell = worksheet[nextDescAddress];
-                            const nextPriceCell = worksheet[nextPriceAddress];
-
-                            const nextHasDescription = nextDescCell && nextDescCell.v && String(nextDescCell.v).trim() !== '';
-                            const nextHasPrice = nextPriceCell && nextPriceCell.v && String(nextPriceCell.v).trim() !== '';
-
-                            // If next row has no price and no description, exclude current row and stop
-                            if (!nextHasPrice && !nextHasDescription) {
-                                shouldExcludeAndStop = true;
-                            }
-                        } else {
-                            // If we're at the end of the range and this row only has description (no price),
-                            // exclude it as it's likely not a valid data row
-                            shouldExcludeAndStop = true;
-                        }
-
-                        if (shouldExcludeAndStop) {
-                            break;
-                        }
-                    }
-
-                    // Extract original row data
-                    const originalRowData: any[] = [];
-                    for (let col = range.s.c; col <= range.e.c; col++) {
-                        const cellAddress = XLSX.utils.encode_cell({ r: row, c: col });
-                        const cell = worksheet[cellAddress];
-                        originalRowData.push(cell && cell.v ? cell.v : '');
-                    }
-
-                    // Apply price divider to the price
-                    let adjustedPrice = NaN;
-                    if (priceCell && priceCell.v) {
-                        const originalPrice = Number(priceCell.v);
-                        const priceDivider = this.getPriceDividerForCategory(fileInfo.category);
-                        const safeDivider = priceDivider > 0 ? priceDivider : 1;
-                        adjustedPrice = originalPrice / safeDivider;
-                    }
-
-                    rows.push({
-                        fileName: fileInfo.fileName,
-                        description: String(descCell.v),
-                        price: adjustedPrice,
-                        unit: unitCell && unitCell.v ? String(unitCell.v) : '',
-                        remarks: remarksCell && remarksCell.v ? String(remarksCell.v) : '',
-                        count: 0,
-                        included: true, // Default to included
-                        category: fileInfo.category,
-                        originalData: originalRowData,
-                        originalHeaders: originalHeaders
-                    });
+                let adjustedPrice = NaN;
+                if (priceCell && priceCell.v !== undefined && priceCell.v !== null && String(priceCell.v).trim() !== '') {
+                    const originalPrice = Number(priceCell.v);
+                    const priceDivider = this.getPriceDividerForCategory(fileInfo.category);
+                    const safeDivider = priceDivider > 0 ? priceDivider : 1;
+                    adjustedPrice = originalPrice / safeDivider;
                 }
 
-                resolve(rows);
-            };
+                rows.push({
+                    fileName: fileInfo.fileName,
+                    description: String(descCell.v),
+                    price: adjustedPrice,
+                    unit: unitCell && unitCell.v ? String(unitCell.v) : '',
+                    remarks: remarksCell && remarksCell.v ? String(remarksCell.v) : '',
+                    count: 0,
+                    included: true,
+                    category: fileInfo.category,
+                    originalData: originalRowData,
+                    originalHeaders
+                });
+            }
 
-            reader.readAsArrayBuffer(fileInfo.file);
-        });
+            return rows;
+        } catch (error) {
+            console.error(`Failed to extract data from "${fileInfo.fileName}":`, error);
+            return [];
+        }
     }
 
     private getPriceDividerForCategory(category?: string): number {
@@ -464,11 +446,9 @@ export class DataService {
         if (category && dividers[category] !== undefined) {
             return dividers[category];
         }
-
         if (dividers['Bonded'] !== undefined) {
             return dividers['Bonded'];
         }
-
         const firstDivider = Object.values(dividers).find(value => typeof value === 'number');
         return typeof firstDivider === 'number' ? firstDivider : 1;
     }
@@ -504,14 +484,13 @@ export class DataService {
 
     setPriceDivider(divider: number, category?: string): void {
         const current = this.priceDividerSubject.value;
-        const normalizedCategory = category ?? null;
-
         let updated: PriceDividerMap;
-        if (normalizedCategory) {
+
+        if (category) {
             updated = {
                 ...DEFAULT_PRICE_DIVIDERS,
                 ...current,
-                [normalizedCategory]: divider
+                [category]: divider
             };
         } else {
             const categories = Object.keys({ ...DEFAULT_PRICE_DIVIDERS, ...current });
@@ -522,9 +501,8 @@ export class DataService {
         }
 
         this.priceDividerSubject.next(updated);
-        // Automatically reprocess data when price divider changes
         if (this.supplierFilesSubject.value.length > 0) {
-            this.processSupplierFiles();
+            void this.processSupplierFiles();
         }
     }
 
@@ -562,224 +540,17 @@ export class DataService {
     async updateFileTopLeftCell(fileName: string, topLeftCell: string): Promise<void> {
         const currentFiles = this.supplierFilesSubject.value;
         const fileIndex = currentFiles.findIndex(f => f.fileName === fileName);
-
         if (fileIndex === -1) {
             return;
         }
 
         const fileInfo = currentFiles[fileIndex];
+        const updatedFileInfo = await this.analyzeFile(fileInfo.file, topLeftCell, fileInfo.category);
 
-        // Re-analyze the file with the new top left cell
-        const updatedFileInfo = await this.analyzeFileWithTopLeft(fileInfo.file, topLeftCell, fileInfo.category);
-
-        // Update the file in the array
         const updatedFiles = [...currentFiles];
         updatedFiles[fileIndex] = updatedFileInfo;
 
         this.supplierFilesSubject.next(updatedFiles);
-
-        // Reprocess files to update data
         await this.processSupplierFiles();
     }
-
-    private async analyzeFileWithTopLeft(file: File, topLeftCell: string, category?: string): Promise<SupplierFileInfo> {
-        return new Promise((resolve) => {
-            const reader = new FileReader();
-
-            reader.onload = (e: any) => {
-                const data = new Uint8Array(e.target.result);
-                const workbook = XLSX.read(data, { type: 'array' });
-                const firstSheetName = workbook.SheetNames[0];
-                const worksheet = workbook.Sheets[firstSheetName];
-
-                const range = XLSX.utils.decode_range(worksheet['!ref'] || 'A1:Z100');
-                let topLeftCellRef: XLSX.CellAddress;
-
-                try {
-                    topLeftCellRef = XLSX.utils.decode_cell(topLeftCell);
-                } catch {
-                    topLeftCellRef = XLSX.utils.decode_cell('A1');
-                }
-
-                let descriptionColumn = 'NOT FOUND';
-                let priceColumn = 'NOT FOUND';
-                let unitColumn = 'NOT FOUND';
-                let remarksColumn = 'NOT FOUND';
-                let descriptionHeader = '';
-                let priceHeader = '';
-                let unitHeader = '';
-                let remarksHeader = '';
-                let rowCount = 0;
-
-                // Extract headers from the specified top left cell
-                for (let col = range.s.c; col <= range.e.c; col++) {
-                    const headerAddress = XLSX.utils.encode_cell({ r: topLeftCellRef.r, c: col });
-                    const headerCell = worksheet[headerAddress];
-
-                    if (headerCell && headerCell.v) {
-                        const headerValue = String(headerCell.v).toLowerCase().trim();
-                        const headerText = String(headerCell.v);
-
-                        if (headerValue.includes('description') || headerValue.includes('descrption') ||
-                            headerValue.includes('item') || headerValue.includes('product') ||
-                            headerValue.includes('name') || headerValue.includes('product description') ||
-                            headerValue.includes('product description (en)')) {
-                            descriptionColumn = XLSX.utils.encode_col(col);
-                            descriptionHeader = headerText;
-                        }
-
-                        if ((headerValue.includes('price') ||
-                            headerValue.includes('cost') ||
-                            headerValue.includes('unit aud') ||
-                            headerValue.includes('value') ||
-                            headerValue.includes('precio')) && headerValue.length < 25) {
-                            priceColumn = XLSX.utils.encode_col(col);
-                            priceHeader = headerText;
-                        }
-
-                        if (headerValue === 'unit' ||
-                            headerValue === 'units' ||
-                            headerValue === 'uom' ||
-                            headerValue === 'uoms' ||
-                            headerValue === 'u.m.' ||
-                            headerValue === 'um' ||
-                            headerValue === 'u.o.m.' ||
-                            headerValue === 'u m') {
-                            unitColumn = XLSX.utils.encode_col(col);
-                            unitHeader = headerText;
-                        }
-
-                        if (headerValue.includes('remark') ||
-                            headerValue.includes('comment') ||
-                            headerValue.includes('comentarios') ||
-                            headerValue.includes('presentation')) {
-                            remarksColumn = XLSX.utils.encode_col(col);
-                            remarksHeader = headerText;
-                        }
-                    }
-                }
-
-                // If columns were not found, set them to "NOT FOUND"
-                if (descriptionColumn === 'NOT FOUND') {
-                    descriptionHeader = 'NOT FOUND';
-                }
-                if (priceColumn === 'NOT FOUND') {
-                    priceHeader = 'NOT FOUND';
-                }
-                if (unitColumn === 'NOT FOUND') {
-                    unitHeader = 'NOT FOUND';
-                }
-                if (remarksColumn === 'NOT FOUND') {
-                    remarksHeader = 'NOT FOUND';
-                }
-
-                // Count rows
-                if (descriptionColumn !== 'NOT FOUND' && priceColumn !== 'NOT FOUND') {
-                    const descColIndex = XLSX.utils.decode_col(descriptionColumn);
-                    const priceColIndex = XLSX.utils.decode_col(priceColumn);
-                    let consecutiveBlankDescriptions = 0;
-
-                    for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                        const descAddress = XLSX.utils.encode_cell({ r: dataRow, c: descColIndex });
-                        const priceAddress = XLSX.utils.encode_cell({ r: dataRow, c: priceColIndex });
-
-                        const descCell = worksheet[descAddress];
-                        const priceCell = worksheet[priceAddress];
-
-                        const hasDescription = descCell && descCell.v && String(descCell.v).trim() !== '';
-                        const hasPrice = priceCell && priceCell.v && String(priceCell.v).trim() !== '';
-
-                        // Check for 3 consecutive blank descriptions
-                        if (!hasDescription) {
-                            consecutiveBlankDescriptions++;
-                            if (consecutiveBlankDescriptions >= 3) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        // Reset consecutive blank descriptions counter when we find a description
-                        consecutiveBlankDescriptions = 0;
-
-                        // Check if this row has only description (no price)
-                        if (hasDescription && !hasPrice) {
-                            // Look ahead to the next row
-                            const nextRow = dataRow + 1;
-                            let shouldExcludeAndStop = false;
-
-                            if (nextRow <= range.e.r) {
-                                const nextDescAddress = XLSX.utils.encode_cell({ r: nextRow, c: descColIndex });
-                                const nextPriceAddress = XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex });
-                                const nextDescCell = worksheet[nextDescAddress];
-                                const nextPriceCell = worksheet[nextPriceAddress];
-
-                                const nextHasDescription = nextDescCell && nextDescCell.v && String(nextDescCell.v).trim() !== '';
-                                const nextHasPrice = nextPriceCell && nextPriceCell.v && String(nextPriceCell.v).trim() !== '';
-
-                                // If next row has no price and no description, exclude current row and stop
-                                if (!nextHasPrice && !nextHasDescription) {
-                                    shouldExcludeAndStop = true;
-                                }
-                            } else {
-                                // If we're at the end of the range and this row only has description (no price),
-                                // exclude it as it's likely not a valid data row
-                                shouldExcludeAndStop = true;
-                            }
-
-                            if (shouldExcludeAndStop) {
-                                break;
-                            }
-                        }
-
-                        // Count this row
-                        rowCount++;
-                    }
-                } else {
-                    // Count rows based on any data
-                    let consecutiveBlankRows = 0;
-                    for (let dataRow = topLeftCellRef.r + 1; dataRow <= range.e.r; dataRow++) {
-                        let hasData = false;
-                        for (let col = range.s.c; col <= range.e.c; col++) {
-                            const cellAddress = XLSX.utils.encode_cell({ r: dataRow, c: col });
-                            const cell = worksheet[cellAddress];
-                            if (cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '') {
-                                hasData = true;
-                                break;
-                            }
-                        }
-                        if (hasData) {
-                            rowCount++;
-                            consecutiveBlankRows = 0;
-                        } else {
-                            consecutiveBlankRows++;
-                            if (consecutiveBlankRows >= 3) {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                const fileName = file.name.replace(/\.[^/.]+$/, ''); // Remove extension
-
-                resolve({
-                    fileName,
-                    topLeftCell,
-                    descriptionColumn,
-                    priceColumn,
-                    unitColumn,
-                    remarksColumn,
-                    descriptionHeader,
-                    priceHeader,
-                    unitHeader,
-                    remarksHeader,
-                    rowCount,
-                    file,
-                    category
-                });
-            };
-
-            reader.readAsArrayBuffer(file);
-        });
-    }
 }
-

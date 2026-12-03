@@ -1,94 +1,56 @@
-const functions = require('firebase-functions');
-const admin = require('firebase-admin');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
+const { logger } = require('firebase-functions');
+const { initializeApp } = require('firebase-admin/app');
+const { getFirestore, Timestamp } = require('firebase-admin/firestore');
 
-admin.initializeApp();
+initializeApp();
 
-// Cloud Function to clean up old logs (older than 5 days)
-exports.cleanupOldLogs = functions.pubsub.schedule('0 2 * * *').onRun(async (context) => {
-    const db = admin.firestore();
-    const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - 5); // 5 days ago
+const RETENTION_DAYS = 5;
+const BATCH_LIMIT = 450; // Stay safely under Firestore's 500-op batch limit
 
-    console.log('Starting cleanup of logs older than:', cutoffDate);
+/**
+ * Scheduled 2nd-gen Cloud Function to delete application logs older than 5 days.
+ * Deletes in chunks of 450 to avoid exceeding Firestore's 500-write batch limit.
+ */
+exports.cleanupOldLogs = onSchedule(
+    {
+        schedule: '0 2 * * *',
+        timeZone: 'Etc/UTC'
+    },
+    async () => {
+        const db = getFirestore();
+        const cutoffDate = new Date();
+        cutoffDate.setDate(cutoffDate.getDate() - RETENTION_DAYS);
+        const cutoffTimestamp = Timestamp.fromDate(cutoffDate);
 
-    try {
+        logger.info('Starting cleanup of logs older than', { cutoffDate: cutoffDate.toISOString() });
+
         const logsRef = db.collection('application_logs');
-        const oldLogsQuery = logsRef.where('timestamp', '<', admin.firestore.Timestamp.fromDate(cutoffDate));
+        let totalDeleted = 0;
 
-        const snapshot = await oldLogsQuery.get();
+        while (true) {
+            const snapshot = await logsRef
+                .where('timestamp', '<', cutoffTimestamp)
+                .limit(BATCH_LIMIT)
+                .get();
 
-        if (snapshot.empty) {
-            console.log('No old logs found to delete');
-            return null;
+            if (snapshot.empty) {
+                break;
+            }
+
+            const batch = db.batch();
+            for (const doc of snapshot.docs) {
+                batch.delete(doc.ref);
+            }
+            await batch.commit();
+
+            totalDeleted += snapshot.size;
+
+            if (snapshot.size < BATCH_LIMIT) {
+                break;
+            }
         }
 
-        const batch = db.batch();
-        let deleteCount = 0;
-
-        snapshot.docs.forEach((doc) => {
-            batch.delete(doc.ref);
-            deleteCount++;
-        });
-
-        await batch.commit();
-
-        console.log(`Successfully deleted ${deleteCount} old log entries`);
-        return { deletedCount: deleteCount };
-    } catch (error) {
-        console.error('Error during log cleanup:', error);
-        throw error;
+        logger.info('Completed log cleanup', { deletedCount: totalDeleted });
     }
-});
-
-// Cloud Function to get log statistics
-exports.getLogStats = functions.https.onCall(async (data, context) => {
-    const db = admin.firestore();
-
-    try {
-        const logsRef = db.collection('application_logs');
-
-        // Get total count
-        const totalSnapshot = await logsRef.count().get();
-        const totalLogs = totalSnapshot.data().count;
-
-        // Get logs by category
-        const categories = ['user_action', 'file_upload', 'data_processing', 'export', 'navigation', 'error', 'system'];
-        const categoryStats = {};
-
-        for (const category of categories) {
-            const categorySnapshot = await logsRef.where('category', '==', category).count().get();
-            categoryStats[category] = categorySnapshot.data().count;
-        }
-
-        // Get logs by level
-        const levels = ['info', 'warn', 'error', 'debug'];
-        const levelStats = {};
-
-        for (const level of levels) {
-            const levelSnapshot = await logsRef.where('level', '==', level).count().get();
-            levelStats[level] = levelSnapshot.data().count;
-        }
-
-        // Get recent activity (last 24 hours)
-        const oneDayAgo = new Date();
-        oneDayAgo.setDate(oneDayAgo.getDate() - 1);
-
-        const recentSnapshot = await logsRef
-            .where('timestamp', '>=', admin.firestore.Timestamp.fromDate(oneDayAgo))
-            .count()
-            .get();
-
-        const recentLogs = recentSnapshot.data().count;
-
-        return {
-            totalLogs,
-            categoryStats,
-            levelStats,
-            recentLogs,
-            lastUpdated: new Date().toISOString()
-        };
-    } catch (error) {
-        console.error('Error getting log stats:', error);
-        throw new functions.https.HttpsError('internal', 'Failed to get log statistics');
-    }
-});
+);

@@ -1,18 +1,15 @@
+import { provideZoneChangeDetection } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { provideRouter } from '@angular/router';
+import { provideHttpClient } from '@angular/common/http';
 import { AppComponent } from './app/app.component';
 import { routes } from './app/app.routes';
-import { provideFirebaseApp, initializeApp } from '@angular/fire/app';
-import { getFirestore, provideFirestore } from '@angular/fire/firestore';
-import { provideHttpClient } from '@angular/common/http';
-import { environment } from './environments/environment';
 
 bootstrapApplication(AppComponent, {
     providers: [
+        provideZoneChangeDetection({ eventCoalescing: true }),
         provideRouter(routes),
-        provideHttpClient(),
-        provideFirebaseApp(() => initializeApp(environment.firebase)),
-        provideFirestore(() => getFirestore())
+        provideHttpClient()
     ]
 }).catch(err => {
     console.error('Application bootstrap failed:', {
@@ -22,4 +19,3 @@ bootstrapApplication(AppComponent, {
         url: window.location.href
     });
 });
-

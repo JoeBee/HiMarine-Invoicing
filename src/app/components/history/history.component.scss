@@ -1,8 +1,9 @@
 .history-container {
     background-color: #f0fff0;
     min-height: calc(100vh - 120px);
-    margin: -40px -20px;
-    padding: 60px 20px;
+    margin: -40px 0;
+    padding: 40px 20px;
+    overflow-x: hidden;
 
     .content-wrapper {
         max-width: 100%;
@@ -15,6 +16,8 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
     margin-bottom: 30px;
     padding-bottom: 20px;
     border-bottom: 2px solid #e0e0e0;
@@ -85,12 +88,18 @@
             border-radius: 4px;
             font-size: 0.9rem;
             background-color: white;
+            width: 100%;
+            min-width: 0;
 
             &:focus {
                 outline: none;
                 border-color: #007bff;
                 box-shadow: 0 0 0 2px rgba(0, 123, 255, 0.25);
             }
+        }
+
+        select {
+            padding-right: 28px;
         }
 
         button {
@@ -291,19 +300,6 @@
                     .timestamp-time {
                         font-size: 0.8rem;
                         color: #888;
-                    }
-                }
-
-                &.level {
-                    .level-badge {
-                        display: inline-block;
-                        padding: 4px 8px;
-                        border-radius: 12px;
-                        font-size: 0.75rem;
-                        font-weight: 600;
-                        text-transform: uppercase;
-                        min-width: 50px;
-                        text-align: center;
                     }
                 }
 
@@ -569,27 +565,6 @@
             box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
         }
     }
-}
-
-// Level-specific styling
-.log-error .level-badge {
-    background-color: #dc3545;
-    color: white;
-}
-
-.log-warn .level-badge {
-    background-color: #ffc107;
-    color: #212529;
-}
-
-.log-info .level-badge {
-    background-color: #007bff;
-    color: white;
-}
-
-.log-debug .level-badge {
-    background-color: #6c757d;
-    color: white;
 }
 
 // Responsive design
