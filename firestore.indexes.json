@@ -5,16 +5,6 @@
             "queryScope": "COLLECTION",
             "fields": [
                 {
-                    "fieldPath": "timestamp",
-                    "order": "DESCENDING"
-                }
-            ]
-        },
-        {
-            "collectionGroup": "application_logs",
-            "queryScope": "COLLECTION",
-            "fields": [
-                {
                     "fieldPath": "category",
                     "order": "ASCENDING"
                 },
