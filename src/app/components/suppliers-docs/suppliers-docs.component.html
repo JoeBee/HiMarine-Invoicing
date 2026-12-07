@@ -208,7 +208,7 @@
             <table>
               <thead>
                 <tr>
-                  @for (header of previewDialogHeaders; track header; let i = $index) {
+                  @for (header of previewDialogHeaders; track $index; let i = $index) {
                     <th
                     [class.highlight-column]="isPreviewColumnHighlighted(i)">{{ header }}</th>
                   }
@@ -217,7 +217,7 @@
               <tbody>
                 @for (row of previewDialogRows; track row) {
                   <tr>
-                    @for (cell of row; track cell; let i = $index) {
+                    @for (cell of row; track $index; let i = $index) {
                       <td
                       [class.highlight-column]="isPreviewColumnHighlighted(i)">{{ cell }}</td>
                     }

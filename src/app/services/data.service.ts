@@ -100,6 +100,112 @@ export class DataService {
         return Boolean(cell && cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '');
     }
 
+    private isPriceCellPresent(cell: XLSX.CellObject | undefined): boolean {
+        return Boolean(cell && cell.v && String(cell.v).trim() !== '');
+    }
+
+    private getEffectiveDescriptionCell(
+        worksheet: XLSX.WorkSheet,
+        row: number,
+        range: XLSX.Range,
+        descColIndex: number,
+        priceColIndex: number,
+        unitColIndex: number,
+        remarksColIndex: number
+    ): XLSX.CellObject | undefined {
+        const directCell = worksheet[XLSX.utils.encode_cell({ r: row, c: descColIndex })];
+        if (this.isCellNonEmpty(directCell)) {
+            return directCell;
+        }
+
+        const priceCell = priceColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: priceColIndex })] : undefined;
+        const unitCell = unitColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: unitColIndex })] : undefined;
+        const remarksCell = remarksColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: remarksColIndex })] : undefined;
+        if (this.isPriceCellPresent(priceCell) || this.isCellNonEmpty(unitCell) || this.isCellNonEmpty(remarksCell)) {
+            return undefined;
+        }
+
+        const merges = worksheet['!merges'];
+        if (merges) {
+            for (const merge of merges) {
+                if (merge.s.r === row && merge.e.r === row && merge.s.c <= descColIndex && merge.e.c >= descColIndex) {
+                    const mergeOrigin = worksheet[XLSX.utils.encode_cell({ r: merge.s.r, c: merge.s.c })];
+                    if (this.isCellNonEmpty(mergeOrigin)) {
+                        return mergeOrigin;
+                    }
+                }
+            }
+        }
+
+        let candidate: XLSX.CellObject | undefined;
+        for (let col = range.s.c; col <= range.e.c; col++) {
+            const cell = worksheet[XLSX.utils.encode_cell({ r: row, c: col })];
+            if (!this.isCellNonEmpty(cell)) {
+                continue;
+            }
+            if (col >= descColIndex || candidate) {
+                return undefined;
+            }
+            candidate = cell;
+        }
+
+        if (candidate && /[a-zA-Z]/.test(String(candidate.v))) {
+            return candidate;
+        }
+
+        return undefined;
+    }
+
+    private shouldStopAfterUnpricedRow(
+        worksheet: XLSX.WorkSheet,
+        row: number,
+        range: XLSX.Range,
+        descColIndex: number,
+        priceColIndex: number,
+        unitColIndex: number,
+        remarksColIndex: number
+    ): boolean {
+        const nextRow = row + 1;
+        if (nextRow > range.e.r) {
+            return true;
+        }
+
+        const nextDesc = this.getEffectiveDescriptionCell(
+            worksheet,
+            nextRow,
+            range,
+            descColIndex,
+            priceColIndex,
+            unitColIndex,
+            remarksColIndex
+        );
+        const nextPrice = this.isPriceCellPresent(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex })]);
+        if (nextDesc || nextPrice) {
+            return false;
+        }
+
+        const rowAfterBlank = row + 2;
+        if (rowAfterBlank <= range.e.r) {
+            const afterBlankDesc = this.getEffectiveDescriptionCell(
+                worksheet,
+                rowAfterBlank,
+                range,
+                descColIndex,
+                priceColIndex,
+                unitColIndex,
+                remarksColIndex
+            );
+            const afterBlankPrice = this.isPriceCellPresent(
+                worksheet[XLSX.utils.encode_cell({ r: rowAfterBlank, c: priceColIndex })]
+            );
+            if (afterBlankDesc && afterBlankPrice) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private detectHeaderColumns(
         worksheet: XLSX.WorkSheet,
         headerRow: number,
@@ -167,6 +273,8 @@ export class DataService {
         range: XLSX.Range,
         descriptionColumn: string,
         priceColumn: string,
+        unitColumn: string,
+        remarksColumn: string,
         fallbackAnyData: boolean
     ): number {
         let rowCount = 0;
@@ -174,13 +282,23 @@ export class DataService {
         if (descriptionColumn !== 'NOT FOUND' && priceColumn !== 'NOT FOUND') {
             const descColIndex = XLSX.utils.decode_col(descriptionColumn);
             const priceColIndex = XLSX.utils.decode_col(priceColumn);
+            const unitColIndex = unitColumn !== 'NOT FOUND' ? XLSX.utils.decode_col(unitColumn) : -1;
+            const remarksColIndex = remarksColumn !== 'NOT FOUND' ? XLSX.utils.decode_col(remarksColumn) : -1;
             let consecutiveBlankDescriptions = 0;
 
             for (let dataRow = headerRow + 1; dataRow <= range.e.r; dataRow++) {
-                const descCell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: descColIndex })];
+                const descCell = this.getEffectiveDescriptionCell(
+                    worksheet,
+                    dataRow,
+                    range,
+                    descColIndex,
+                    priceColIndex,
+                    unitColIndex,
+                    remarksColIndex
+                );
                 const priceCell = worksheet[XLSX.utils.encode_cell({ r: dataRow, c: priceColIndex })];
-                const hasDescription = this.isCellNonEmpty(descCell);
-                const hasPrice = this.isCellNonEmpty(priceCell);
+                const hasDescription = Boolean(descCell);
+                const hasPrice = this.isPriceCellPresent(priceCell);
 
                 if (!hasDescription) {
                     consecutiveBlankDescriptions++;
@@ -192,16 +310,16 @@ export class DataService {
 
                 consecutiveBlankDescriptions = 0;
 
-                if (!hasPrice) {
-                    const nextRow = dataRow + 1;
-                    if (nextRow > range.e.r) {
-                        break;
-                    }
-                    const nextHasDesc = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: descColIndex })]);
-                    const nextHasPrice = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex })]);
-                    if (!nextHasDesc && !nextHasPrice) {
-                        break;
-                    }
+                if (!hasPrice && this.shouldStopAfterUnpricedRow(
+                    worksheet,
+                    dataRow,
+                    range,
+                    descColIndex,
+                    priceColIndex,
+                    unitColIndex,
+                    remarksColIndex
+                )) {
+                    break;
                 }
 
                 rowCount++;
@@ -303,6 +421,8 @@ export class DataService {
                 range,
                 detected.descriptionColumn,
                 detected.priceColumn,
+                detected.unitColumn,
+                detected.remarksColumn,
                 Boolean(explicitTopLeftCell)
             );
 
@@ -372,13 +492,21 @@ export class DataService {
             let consecutiveBlankDescriptions = 0;
 
             for (let row = topLeftCellRef.r + 1; row <= range.e.r; row++) {
-                const descCell = worksheet[XLSX.utils.encode_cell({ r: row, c: descColIndex })];
+                const descCell = this.getEffectiveDescriptionCell(
+                    worksheet,
+                    row,
+                    range,
+                    descColIndex,
+                    priceColIndex,
+                    unitColIndex,
+                    remarksColIndex
+                );
                 const priceCell = priceColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: priceColIndex })] : undefined;
                 const unitCell = unitColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: unitColIndex })] : undefined;
                 const remarksCell = remarksColIndex >= 0 ? worksheet[XLSX.utils.encode_cell({ r: row, c: remarksColIndex })] : undefined;
 
-                const hasDescription = this.isCellNonEmpty(descCell);
-                const hasPrice = this.isCellNonEmpty(priceCell);
+                const hasDescription = Boolean(descCell);
+                const hasPrice = this.isPriceCellPresent(priceCell);
 
                 if (!hasDescription) {
                     consecutiveBlankDescriptions++;
@@ -390,16 +518,16 @@ export class DataService {
 
                 consecutiveBlankDescriptions = 0;
 
-                if (!hasPrice && priceColIndex >= 0) {
-                    const nextRow = row + 1;
-                    if (nextRow > range.e.r) {
-                        break;
-                    }
-                    const nextHasDesc = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: descColIndex })]);
-                    const nextHasPrice = this.isCellNonEmpty(worksheet[XLSX.utils.encode_cell({ r: nextRow, c: priceColIndex })]);
-                    if (!nextHasDesc && !nextHasPrice) {
-                        break;
-                    }
+                if (!hasPrice && priceColIndex >= 0 && this.shouldStopAfterUnpricedRow(
+                    worksheet,
+                    row,
+                    range,
+                    descColIndex,
+                    priceColIndex,
+                    unitColIndex,
+                    remarksColIndex
+                )) {
+                    break;
                 }
 
                 const originalRowData: unknown[] = [];
@@ -409,7 +537,7 @@ export class DataService {
                 }
 
                 let adjustedPrice = NaN;
-                if (priceCell && priceCell.v !== undefined && priceCell.v !== null && String(priceCell.v).trim() !== '') {
+                if (hasPrice && priceCell) {
                     const originalPrice = Number(priceCell.v);
                     const priceDivider = this.getPriceDividerForCategory(fileInfo.category);
                     const safeDivider = priceDivider > 0 ? priceDivider : 1;
@@ -418,10 +546,10 @@ export class DataService {
 
                 rows.push({
                     fileName: fileInfo.fileName,
-                    description: String(descCell.v),
+                    description: String(descCell!.v).trim(),
                     price: adjustedPrice,
-                    unit: unitCell && unitCell.v ? String(unitCell.v) : '',
-                    remarks: remarksCell && remarksCell.v ? String(remarksCell.v) : '',
+                    unit: unitCell && unitCell.v !== undefined && unitCell.v !== null ? String(unitCell.v).trim() : '',
+                    remarks: remarksCell && remarksCell.v !== undefined && remarksCell.v !== null ? String(remarksCell.v).trim() : '',
                     count: 0,
                     included: true,
                     category: fileInfo.category,

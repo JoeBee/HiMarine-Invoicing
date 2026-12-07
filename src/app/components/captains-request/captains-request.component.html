@@ -326,7 +326,7 @@
           <table>
             <thead>
               <tr>
-                @for (header of rfqState.previewDialogHeaders; track header; let i = $index) {
+                @for (header of rfqState.previewDialogHeaders; track $index; let i = $index) {
                   <th
                     [class.highlight-column]="rfqState.isPreviewColumnHighlighted(i)">
                     {{ header }}
@@ -337,7 +337,7 @@
             <tbody>
               @for (row of rfqState.previewDialogRows; track row) {
                 <tr>
-                  @for (cell of row; track cell; let i = $index) {
+                  @for (cell of row; track $index; let i = $index) {
                     <td
                       [class.highlight-column]="rfqState.isPreviewColumnHighlighted(i)">
                       {{ cell }}

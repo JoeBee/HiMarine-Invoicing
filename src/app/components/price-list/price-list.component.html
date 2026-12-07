@@ -181,14 +181,14 @@
                                     <table class="original-table">
                                       <thead>
                                         <tr>
-                                          @for (header of row.originalHeaders; track header) {
+                                          @for (header of row.originalHeaders; track $index) {
                                             <th>{{ header }}</th>
                                           }
                                         </tr>
                                       </thead>
                                       <tbody>
                                         <tr>
-                                          @for (cellData of row.originalData; track cellData) {
+                                          @for (cellData of row.originalData; track $index) {
                                             <td>{{ cellData }}</td>
                                           }
                                         </tr>

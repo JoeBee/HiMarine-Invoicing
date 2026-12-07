@@ -9,6 +9,13 @@ import { FRESH_PROVISIONS_LIST, NOT_FRESH } from '../../constants/fresh-provisio
 import { COUNTRIES } from '../../constants/countries.constants';
 import { CURRENCY_SYMBOL_MAP, CurrencyCode, getCurrencyExcelFormat } from '../../utils/currency.utils';
 import { downloadBlob } from '../../utils/file.utils';
+import {
+    getInvalidPriceRecords,
+    getValidPriceRecords,
+    isInvalidRow,
+    isPriceValid,
+    isSectionHeading
+} from '../../utils/price-list-row.utils';
 
 interface SortState {
     column: string;
@@ -98,57 +105,23 @@ export class PriceListComponent implements OnInit {
     // Select all methods removed
 
     isSectionHeading(row: ProcessedDataRow): boolean {
-        // Section heading has description but no price, unit, or remarks
-        return !!row.description && isNaN(row.price) && !row.unit && !row.remarks;
+        return isSectionHeading(row);
     }
 
-    isPriceValid(price: any): boolean {
-        return typeof price === 'number' && !isNaN(price) && isFinite(price);
+    isPriceValid(price: unknown): boolean {
+        return isPriceValid(price);
     }
 
     isInvalidRow(row: ProcessedDataRow): boolean {
-        // Check if row has description but no valid price
-        if (!row.description || !this.isPriceValid(row.price)) {
-            const descLower = row.description?.toLowerCase().trim() || '';
-            
-            // Exclude rows that look like headers/footers
-            const invalidPatterns = [
-                /^director$/i,
-                /^master$/i,
-                /@.*\.(com|net|org|edu|gov)/i, // Email addresses
-                /^nb:\s*email/i, // "NB: Email" patterns
-                /^email/i
-            ];
-            
-            // Check if description matches any invalid pattern
-            for (const pattern of invalidPatterns) {
-                if (pattern.test(descLower)) {
-                    return true;
-                }
-            }
-            
-            // Exclude rows with description but no price that are clearly not data
-            if (descLower && !this.isPriceValid(row.price) && !row.unit && !row.remarks) {
-                // If it's a single word or very short text, likely a header/footer
-                if (descLower.split(/\s+/).length <= 2 && descLower.length < 50) {
-                    return true;
-                }
-            }
-        }
-        
-        return false;
+        return isInvalidRow(row);
     }
 
     validatePrices(): void {
-        this.invalidPriceRecords = this.processedData.filter(row => 
-            !this.isPriceValid(row.price) && !this.isSectionHeading(row)
-        );
+        this.invalidPriceRecords = getInvalidPriceRecords(this.processedData);
     }
 
     getValidPriceRecords(): ProcessedDataRow[] {
-        return this.processedData.filter(row =>
-            !this.isInvalidRow(row) && (this.isPriceValid(row.price) || this.isSectionHeading(row))
-        );
+        return getValidPriceRecords(this.processedData);
     }
 
     showInvalidPricesDialog(): void {

@@ -79,12 +79,12 @@
                     }
                   </tr>
                   <tr>
-                    @for (header of set.invoiceHeaders; track header) {
+                    @for (header of set.invoiceHeaders; track $index) {
                       <th class="invoice-column"
                       [class.right-aligned]="isRightAlignedHeader(header)">{{ header }}</th>
                     }
                     @for (headers of set.supplierQuotationHeaders; track headers; let fileIndex = $index) {
-                      @for (header of getFilteredHeaders(set, fileIndex, headers); track header) {
+                      @for (header of getFilteredHeaders(set, fileIndex, headers); track $index) {
                         <th
                           [class]="fileIndex % 2 === 0 ? 'supplier-column' : 'supplier-column-alt'">
                           @if (!set.supplierQuotationFiles[fileIndex].isBlank) {
@@ -99,14 +99,14 @@
                 <tbody>
                   @for (invoiceRow of set.invoiceData; track invoiceRow; let rowIndex = $index) {
                     <tr>
-                      @for (header of set.invoiceHeaders; track header) {
+                      @for (header of set.invoiceHeaders; track $index) {
                         <td class="invoice-column"
                           [class.right-aligned]="isRightAlignedHeader(header)">
                           {{ getCellValue(invoiceRow, header) }}
                         </td>
                       }
                       @for (fileHeaders of set.supplierQuotationHeaders; track fileHeaders; let fileIndex = $index) {
-                        @for (header of getFilteredHeaders(set, fileIndex, fileHeaders); track header) {
+                        @for (header of getFilteredHeaders(set, fileIndex, fileHeaders); track $index) {
                           <td
                                                 [ngClass]="{
                                                     'supplier-column': fileIndex % 2 === 0,
